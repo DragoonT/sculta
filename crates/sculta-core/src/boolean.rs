@@ -1238,7 +1238,8 @@ fn arrangement_cdt(
     scratch.pts3.clear();
     scratch.pts3.extend_from_slice(&t.v);
     // Inserted points, merged within the weld distance, with the CDT index of each.
-    let mut ends: SmallVec<[(Vec3, u32); 32]> = SmallVec::new();
+    let ends = &mut scratch.ends;
+    ends.clear();
     for (k, &v) in t.v.iter().enumerate() {
         ends.push((v, k as u32));
     }
@@ -1254,53 +1255,54 @@ fn arrangement_cdt(
             c_sq * (inv_len * inv_len) > on_line_sq
         })
     };
-    // Points on `t`'s boundary go in before interior ones (fewer flips).
-    // `slot == 0` is a steiner point; `slot > 0` writes the resolved vertex ID into `seg_idx[slot - 1]`.
-    let mut order: SmallVec<[(bool, u32, Vec3); 32]> = SmallVec::new();
-    for &p in steiner {
-        order.push((false, 0, p));
-    }
-    for (si, &(p, q)) in segs.iter().enumerate() {
-        let base = (2 * si + 1) as u32;
-        order.push((is_interior(p), base, p));
-        order.push((is_interior(q), base + 1, q));
-    }
-    order.sort_by_key(|&(interior, _, _)| interior);
-    let mut seg_idx: SmallVec<[u32; 64]> = SmallVec::new();
-    seg_idx.resize(segs.len() * 2, u32::MAX);
     let merge_sq = ARR_MERGE * ARR_MERGE;
-    for &(_, slot, p) in &order {
-        if let Some(&(_, existing_vi)) = ends.iter().find(|&&(e, _)| (e - p).len_sq() <= merge_sq) {
-            if slot > 0 {
-                seg_idx[(slot - 1) as usize] = existing_vi;
-            }
-            continue;
+    let mut insert = |p: Vec3| -> Option<u32> {
+        if let Some(&(_, vi)) = ends.iter().find(|&&(e, _)| (e - p).len_sq() <= merge_sq) {
+            return Some(vi);
         }
         if scratch.cdt.p.len() >= ARR_MAX_POINTS {
-            return false;
+            return None;
         }
-        let Some(vi) = scratch.cdt.insert(to2(p)) else {
-            return false;
-        };
+        let vi = scratch.cdt.insert(to2(p))?;
         if vi as usize == scratch.pts3.len() {
             scratch.pts3.push(p);
         } else if vi as usize > scratch.pts3.len() {
-            return false;
+            return None;
         }
         ends.push((p, vi));
-        if slot > 0 {
-            seg_idx[(slot - 1) as usize] = vi;
+        Some(vi)
+    };
+    // Insert boundary points first to limit flips. Defer just the interior
+    // endpoints, preserving the original order within both groups.
+    for &p in steiner {
+        if insert(p).is_none() {
+            return false;
         }
     }
-    for si in 0..segs.len() {
-        let a = seg_idx[2 * si];
-        let b = seg_idx[2 * si + 1];
-        if a == u32::MAX || b == u32::MAX {
-            return false;
+    let interior = &mut scratch.interior;
+    interior.clear();
+    let seg_idx = &mut scratch.seg_idx;
+    seg_idx.clear();
+    for &(p, q) in segs {
+        for point in [p, q] {
+            if is_interior(point) {
+                interior.push((seg_idx.len(), point));
+                seg_idx.push(u32::MAX);
+            } else if let Some(vi) = insert(point) {
+                seg_idx.push(vi);
+            } else {
+                return false;
+            }
         }
-        if a != b && scratch.constrain(a, b).is_none() {
+    }
+    for &(slot, p) in interior.iter() {
+        let Some(vi) = insert(p) else {
             return false;
-        }
+        };
+        seg_idx[slot] = vi;
+    }
+    if scratch.constrain_segments().is_none() {
+        return false;
     }
     let nt = scratch.cdt.t.len();
     let mut area_sum = 0.0;
@@ -1448,6 +1450,32 @@ fn split_tri_arrangement(
     true
 }
 
+// Both operands and subsequent cuts on this thread share the splitting buffers.
+// The BVH query, arrangement and plane splitter clear their own inputs before use.
+struct SplitScratch {
+    cands: Vec<u32>,
+    scratch_a: Vec<(PolyVerts, Aabb)>,
+    scratch_b: Vec<(PolyVerts, Aabb)>,
+    cuts: Vec<CutPlane>,
+    coplanar_cands: Vec<u32>,
+    segs: Vec<(Vec3, Vec3)>,
+    steiner: SmallVec<[Vec3; 16]>,
+    cdt_scratch: crate::cdt::CdtScratch,
+}
+
+thread_local! {
+    static SPLIT_SCRATCH: std::cell::RefCell<SplitScratch> = std::cell::RefCell::new(SplitScratch {
+        cands: Vec::with_capacity(32),
+        scratch_a: Vec::new(),
+        scratch_b: Vec::new(),
+        cuts: Vec::new(),
+        coplanar_cands: Vec::with_capacity(8),
+        segs: Vec::with_capacity(32),
+        steiner: SmallVec::new(),
+        cdt_scratch: crate::cdt::CdtScratch::with_capacity(64, 128),
+    });
+}
+
 #[expect(clippy::too_many_arguments, reason = "one side of the split stage, run on two threads")]
 fn process_csg_side(
     src_tris: &[Tri],
@@ -1459,89 +1487,103 @@ fn process_csg_side(
     split_len: f64,
     fz: &Frozen,
     arrangement: bool,
-) -> Vec<OutTri> {
-    let mut out_tris: Vec<OutTri> = Vec::with_capacity(src_tris.len());
-    let mut cands: Vec<u32> = Vec::with_capacity(32);
-    let mut scratch_a: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
-    let mut scratch_b: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
-    let mut cuts: Vec<CutPlane> = Vec::with_capacity(16);
-    let mut coplanar_cands: Vec<u32> = Vec::with_capacity(8);
-    let mut segs: Vec<(Vec3, Vec3)> = Vec::with_capacity(32);
-    let mut steiner: SmallVec<[Vec3; 16]> = SmallVec::new();
-    let mut cdt_scratch = crate::cdt::CdtScratch::with_capacity(64, 128);
-    let root_bb = other_bvh.root_aabb;
+    out_tris: &mut Vec<OutTri>,
+) {
+    SPLIT_SCRATCH.with_borrow_mut(|scratch| {
+        let SplitScratch {
+            cands, scratch_a, scratch_b, cuts, coplanar_cands, segs, steiner, cdt_scratch,
+        } = scratch;
+        let root_bb = other_bvh.root_aabb;
 
-    for (ti, t) in src_tris.iter().enumerate() {
-        // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
-        if !t.aabb.overlaps(&root_bb, 1e-5) {
-            if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
-                push_out_tri(&src_meta[ti], t.v, flip, &mut out_tris);
+        for (ti, t) in src_tris.iter().enumerate() {
+            // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
+            if !t.aabb.overlaps(&root_bb, 1e-5) {
+                if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
+                    push_out_tri(&src_meta[ti], t.v, flip, out_tris);
+                }
+                continue;
             }
-            continue;
-        }
-        let tm = &src_meta[ti];
-        long_edge_points(t, split_len, &root_bb, fz, &mut steiner);
-        other_bvh.query_aabb(&t.aabb, 1e-5, &mut cands);
-        if cands.is_empty() {
-            let loc = if other_bvh.point_inside(other_tris, t.centroid()) {
-                Loc::Inside
-            } else {
-                Loc::Outside
-            };
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_whole_tri(t, tm, &steiner, flip, &mut out_tris, &mut cdt_scratch);
+            let tm = &src_meta[ti];
+            long_edge_points(t, split_len, &root_bb, fz, steiner);
+            other_bvh.query_aabb(&t.aabb, 1e-5, cands);
+            if cands.is_empty() {
+                let loc = if other_bvh.point_inside(other_tris, t.centroid()) {
+                    Loc::Inside
+                } else {
+                    Loc::Outside
+                };
+                if let Some(flip) = keep_decision(op, is_a, loc) {
+                    emit_whole_tri(t, tm, steiner, flip, out_tris, cdt_scratch);
+                }
+                continue;
             }
-            continue;
-        }
-        if arrangement
-            && split_tri_arrangement(
-                t,
-                tm,
-                &cands,
-                other_tris,
-                other_bvh,
-                op,
-                is_a,
-                &steiner,
-                &mut out_tris,
-                &mut segs,
-                &mut coplanar_cands,
-                &mut cdt_scratch,
-            )
-        {
-            continue;
-        }
-        subdivide_tri_local(t, &cands, other_tris, &mut scratch_a, &mut scratch_b, &mut cuts, &mut coplanar_cands);
-        if scratch_a.is_empty() {
-            // No cutting plane intersected `t` — classify `t.centroid()` directly without polygon emission
-            let loc = classify_point_vs_mesh(t.centroid(), t.normal, other_tris, other_bvh, &coplanar_cands);
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                push_out_tri(tm, t.v, flip, &mut out_tris);
+            if arrangement
+                && split_tri_arrangement(
+                    t,
+                    tm,
+                    cands,
+                    other_tris,
+                    other_bvh,
+                    op,
+                    is_a,
+                    steiner,
+                    out_tris,
+                    segs,
+                    coplanar_cands,
+                    cdt_scratch,
+                )
+            {
+                continue;
             }
-            continue;
-        }
-        for (poly, _) in &scratch_a {
-            let mut c = Vec3::ZERO;
-            for &v in poly {
-                c += v;
+            subdivide_tri_local(t, cands, other_tris, scratch_a, scratch_b, cuts, coplanar_cands);
+            if scratch_a.is_empty() {
+                // No cutting plane intersected `t` — classify `t.centroid()` directly without polygon emission
+                let loc = classify_point_vs_mesh(t.centroid(), t.normal, other_tris, other_bvh, coplanar_cands);
+                if let Some(flip) = keep_decision(op, is_a, loc) {
+                    push_out_tri(tm, t.v, flip, out_tris);
+                }
+                continue;
             }
-            c = c / (poly.len() as f64);
-            let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &coplanar_cands);
-            if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_poly_tris(
-                    poly,
-                    t.normal,
-                    flip,
-                    tm.tag_idx,
-                    tm.lineage,
-                    tm.mat_id,
-                    tm.surface,
-                    &mut out_tris,
-                );
+            for (poly, _) in scratch_a.iter() {
+                let mut c = Vec3::ZERO;
+                for &v in poly {
+                    c += v;
+                }
+                c = c / (poly.len() as f64);
+                let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, coplanar_cands);
+                if let Some(flip) = keep_decision(op, is_a, loc) {
+                    emit_poly_tris(
+                        poly,
+                        t.normal,
+                        flip,
+                        tm.tag_idx,
+                        tm.lineage,
+                        tm.mat_id,
+                        tm.surface,
+                        out_tris,
+                    );
+                }
             }
         }
-    }
-    out_tris
+
+        // Drop spilled polygons and release outlier allocations on long-lived
+        // workers. The triangulation itself is bounded by ARR_MAX_POINTS.
+        fn recycle<T>(items: &mut Vec<T>) {
+            items.clear();
+            if items.capacity() * std::mem::size_of::<T>() > 16 * 1024 {
+                *items = Vec::new();
+            }
+        }
+        recycle(scratch_a);
+        recycle(scratch_b);
+        recycle(cuts);
+        recycle(cands);
+        recycle(coplanar_cands);
+        recycle(segs);
+        recycle(&mut cdt_scratch.ends);
+        recycle(&mut cdt_scratch.interior);
+        recycle(&mut cdt_scratch.seg_idx);
+    });
 }
 
 /// Precomputed operand-A state (`tris_a`, `meta_a`, `bvh_a`, material remap, tag table prefix) so
@@ -1786,65 +1828,32 @@ impl<'a> PreparedCsgA<'a> {
         let meta_a = &self.meta_a;
         let bvh_a = &self.bvh_a;
 
-        // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
-        #[cfg(not(target_arch = "wasm32"))]
-        let out_tris = if src_a.len() + tris_b.len() >= 8_000 {
+        let side_a = |out: &mut Vec<OutTri>| {
+            process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr, out);
+        };
+        let side_b = |out: &mut Vec<OutTri>| {
+            process_csg_side(
+                &tris_b, &meta_b, tris_a, bvh_a, op, false, f64::INFINITY, &NO_FROZEN, arr, out,
+            );
+        };
+        let total = src_a.len() + tris_b.len();
+        let mut out_tris = Vec::with_capacity(total);
+        if cfg!(not(target_arch = "wasm32")) && total >= 8_000 {
             std::thread::scope(|s| {
                 let h_b = s.spawn(|| {
-                    process_csg_side(
-                        &tris_b,
-                        &meta_b,
-                        tris_a,
-                        bvh_a,
-                        op,
-                        false,
-                        f64::INFINITY,
-                        &NO_FROZEN,
-                        arr,
-                    )
+                    let mut out_b = Vec::with_capacity(tris_b.len());
+                    side_b(&mut out_b);
+                    out_b
                 });
-                let mut out_a =
-                    process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-                // A panic on the worker side must not turn into a silently missing half of the result.
+                side_a(&mut out_tris);
                 let out_b = h_b.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                out_a.extend(out_b);
-                out_a
-            })
+                out_tris.extend(out_b);
+            });
         } else {
-            let mut out_a =
-                process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-            let out_b = process_csg_side(
-                &tris_b,
-                &meta_b,
-                tris_a,
-                bvh_a,
-                op,
-                false,
-                f64::INFINITY,
-                &NO_FROZEN,
-                arr,
-            );
-            out_a.extend(out_b);
-            out_a
-        };
-        #[cfg(target_arch = "wasm32")]
-        let out_tris = {
-            let mut out_a =
-                process_csg_side(src_a, meta_a, &tris_b, &bvh_b, op, true, split_len, fz, arr);
-            let out_b = process_csg_side(
-                &tris_b,
-                &meta_b,
-                tris_a,
-                bvh_a,
-                op,
-                false,
-                f64::INFINITY,
-                &NO_FROZEN,
-                arr,
-            );
-            out_a.extend(out_b);
-            out_a
-        };
+            // Keep A before B without allocating and copying a second triangle list.
+            side_a(&mut out_tris);
+            side_b(&mut out_tris);
+        }
 
         let (mut m, bad) = assemble_clean_mesh(out_tris, &self.tag_table, &self.color_srcs, op_id, &self.frozen);
         self.set_output_metadata(&mut m, Some(b));
@@ -7622,6 +7631,28 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrangement_preserves_boundary_order_after_a_failed_split() {
+        let t = Tri {
+            v: [Vec3::ZERO, Vec3::X * 2.0, Vec3::Y * 2.0],
+            normal: Vec3::Z,
+            w: 0.0,
+            aabb: Aabb { min: Vec3::ZERO, max: Vec3::new(2.0, 2.0, 0.0) },
+        };
+        let mut scratch = crate::cdt::CdtScratch::with_capacity(4, 4);
+        let mid = Vec3::new(0.5, 0.5, 0.0);
+        let extra = Vec3::new(1.0, 1.0, 0.0);
+        let segs = [(mid, Vec3::X), (Vec3::Y, mid)];
+        // An interior endpoint is dangling until both segments are present.
+        assert!(!arrangement_cdt(&t, &segs[..1], &[], &mut scratch));
+        assert!(arrangement_cdt(&t, &segs, &[extra], &mut scratch));
+        assert_eq!(&scratch.pts3[3..], &[extra, Vec3::X, Vec3::Y, mid]);
+        assert_eq!(scratch.compute_regions(), 2);
+        assert!(arrangement_cdt(&t, &[], &[extra], &mut scratch));
+        assert_eq!(&scratch.pts3[3..], &[extra]);
+        assert_eq!(scratch.compute_regions(), 1);
+    }
 
     #[test]
     fn split_edge_counts_match_full_check_with_winding_and_seams() {

@@ -30,6 +30,10 @@ fn incircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
 pub(crate) struct CdtScratch {
     pub cdt: Cdt,
     pub pts3: Vec<Vec3>,
+    // Insertion order, delayed endpoints and the resolved indices of each segment.
+    pub ends: Vec<(Vec3, u32)>,
+    pub interior: Vec<(usize, Vec3)>,
+    pub seg_idx: Vec<u32>,
     pub deg: Vec<u32>,
     pub label: Vec<u32>,
     pub rep: Vec<(f64, usize)>,
@@ -43,6 +47,9 @@ impl CdtScratch {
         Self {
             cdt: Cdt::with_capacity(points, tris),
             pts3: Vec::with_capacity(points),
+            ends: Vec::with_capacity(points),
+            interior: Vec::with_capacity(points),
+            seg_idx: Vec::with_capacity(tris),
             deg: Vec::with_capacity(points),
             label: Vec::with_capacity(tris),
             rep: Vec::with_capacity(16),
@@ -83,9 +90,11 @@ impl CdtScratch {
     }
 
     #[inline]
-    pub fn constrain(&mut self, a: u32, b: u32) -> Option<()> {
-        self.cdt
-            .constrain_with_queue(a, b, &mut self.constrain_queue)
+    pub fn constrain_segments(&mut self) -> Option<()> {
+        for pair in self.seg_idx.chunks_exact(2) {
+            self.cdt.constrain_with_queue(pair[0], pair[1], &mut self.constrain_queue)?;
+        }
+        Some(())
     }
 }
 
@@ -160,31 +169,18 @@ impl Cdt {
         orient(a, b, q) / len_sq.sqrt()
     }
 
-    /// Fast test for whether `edge_dist(t, i, q) < -self.tol`, returning `None` on NaN / zero-length edge.
-    /// Avoids `sqrt()` whenever `orient(a, b, q) >= 0.0` (the common inside-edge case).
-    #[inline]
-    fn edge_outside(&self, t: usize, i: usize, q: [f64; 2]) -> Option<bool> {
-        let tri = self.t[t];
-        let a = self.pt(tri[(i + 1) % 3]);
-        let b = self.pt(tri[(i + 2) % 3]);
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let len_sq = dx * dx + dy * dy;
-        let o = orient(a, b, q);
-        if len_sq <= 0.0 || o.is_nan() {
-            return None;
-        }
-        if o >= 0.0 {
-            return Some(false);
-        }
-        Some(o / len_sq.sqrt() < -self.tol)
-    }
-
-    fn locate(&mut self, q: [f64; 2]) -> Option<usize> {
+    /// Return the containing triangle and a bit for each edge within tolerance.
+    /// Retain the walk's edge classifications for insertion, including corner snaps.
+    fn locate(&mut self, q: [f64; 2]) -> Option<(usize, u8)> {
         let mut t = self.last.min(self.t.len() - 1);
         'walk: for _ in 0..(4 * self.t.len() + 8) {
+            let mut on = 0;
             for i in 0..3 {
-                if self.edge_outside(t, i, q)? {
+                let d = self.edge_dist(t, i, q);
+                if d.is_nan() {
+                    return None;
+                }
+                if d < -self.tol {
                     let n = self.nb[t][i];
                     if n == NONE {
                         return None;
@@ -192,15 +188,25 @@ impl Cdt {
                     t = n as usize;
                     continue 'walk;
                 }
+                on |= u8::from(d <= self.tol) << i;
             }
             self.last = t;
-            return Some(t);
+            return Some((t, on));
         }
         // A walk can cycle on near-degenerate input: scan instead.
-        let found =
-            (0..self.t.len()).find(|&t| (0..3).all(|i| self.edge_dist(t, i, q) >= -self.tol))?;
-        self.last = found;
-        Some(found)
+        'scan: for t in 0..self.t.len() {
+            let mut on = 0;
+            for i in 0..3 {
+                let d = self.edge_dist(t, i, q);
+                if d.is_nan() || d < -self.tol {
+                    continue 'scan;
+                }
+                on |= u8::from(d <= self.tol) << i;
+            }
+            self.last = t;
+            return Some((t, on));
+        }
+        None
     }
 
     #[inline]
@@ -219,35 +225,20 @@ impl Cdt {
 
     /// Insert `q`; returns its vertex index (an existing one if `q` coincides with a vertex).
     pub fn insert(&mut self, q: [f64; 2]) -> Option<u32> {
-        let t = self.locate(q)?;
-        let d = [
-            self.edge_dist(t, 0, q),
-            self.edge_dist(t, 1, q),
-            self.edge_dist(t, 2, q),
-        ];
-        let mut on = [0usize; 3];
-        let mut n_on = 0usize;
-        for (i, &di) in d.iter().enumerate() {
-            if di <= self.tol {
-                on[n_on] = i;
-                n_on += 1;
-            }
-        }
+        let (t, on) = self.locate(q)?;
         let v = self.p.len() as u32;
-        match n_on {
+        match on.count_ones() {
             0 => {
                 self.p.push(q);
                 self.split_tri(t, v);
             }
             1 => {
                 self.p.push(q);
-                self.split_edge(t, on[0], v)?;
+                self.split_edge(t, on.trailing_zeros() as usize, v)?;
             }
-            _ => {
-                // On two edges: the shared corner.
-                let k = (0..3).find(|&k| !on[..n_on].contains(&k))?;
-                return Some(self.t[t][k]);
-            }
+            // The shared corner is opposite the one edge that is off the point.
+            2 => return Some(self.t[t][on.trailing_ones() as usize]),
+            _ => return None,
         }
         Some(v)
     }
@@ -274,6 +265,10 @@ impl Cdt {
         self.v_tri[b as usize] = t0;
         self.v_tri[c as usize] = t1;
         self.v_tri.push(t0);
+        // On the first insertion all edges opposite v are fixed outer edges.
+        if t1 == 1 {
+            return;
+        }
         self.legalize_stack.clear();
         self.legalize_stack
             .extend_from_slice(&[(t0, 2), (t1, 2), (t2, 2)]);
@@ -314,6 +309,10 @@ impl Cdt {
         self.v_tri[b as usize] = t0;
         self.v_tri[c as usize] = t1;
         self.v_tri.push(t0);
+        // On the first insertion all edges opposite v are fixed outer edges.
+        if t1 == 1 {
+            return Some(());
+        }
         self.legalize_stack.clear();
         self.legalize_stack.push((t0, 2));
         self.legalize_stack.push((t1, 1));
@@ -750,5 +749,31 @@ impl Cdt {
     pub fn area2(&self, t: usize) -> f64 {
         let tri = self.t[t];
         orient(self.pt(tri[0]), self.pt(tri[1]), self.pt(tri[2]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insertion_distinguishes_corners_edges_and_interior() {
+        let mut cdt = Cdt::with_capacity(8, 8);
+        let corners = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
+        for (i, &p) in corners.iter().enumerate() {
+            assert!(cdt.reset(corners, 1e-9));
+            assert_eq!(cdt.insert(p), Some(i as u32));
+            assert_eq!(cdt.t.len(), 1);
+        }
+        for p in [[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [0.5, -1e-9]] {
+            assert!(cdt.reset(corners, 1e-9));
+            assert_eq!(cdt.insert(p), Some(3));
+            assert_eq!(cdt.t.len(), 2);
+        }
+        assert!(cdt.reset(corners, 1e-9));
+        assert_eq!(cdt.insert([0.5, -1.1e-9]), None);
+        assert_eq!(cdt.insert([0.5, 1.1e-9]), Some(3));
+        assert_eq!(cdt.t.len(), 3);
+        assert_eq!(cdt.insert([0.5, 1.1e-9]), Some(3));
     }
 }
