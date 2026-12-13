@@ -211,25 +211,33 @@ impl TriBvh {
         let uniform = self.uniform_ray_pad;
         for &(ray_dir, inv_dir) in &INSIDE_RAYS {
             let mut hits = 0u32;
-            let completed = self.bvh.traverse_pos_ray(p_lo, p_hi, inv_dir, |leaf| {
-                for &ti in leaf {
-                    let lt = &tris[ti as usize];
-                    let hit_bb = if uniform {
-                        ray_hits_aabb_preshifted(p_lo, p_hi, inv_dir, &lt.aabb)
-                    } else {
-                        ray_hits_aabb_padded(p, inv_dir, &lt.aabb, aabb_ray_pad(&lt.aabb))
-                    };
-                    if !hit_bb {
-                        continue;
+            // On ARM64 the out-of-line callback reloads the ray and tolerances for
+            // every short leaf. Keep them in the traversal loop across leaves.
+            let completed = self.bvh.traverse_pos_ray(
+                p_lo,
+                p_hi,
+                inv_dir,
+                #[cfg_attr(target_arch = "aarch64", inline(always))]
+                |leaf| {
+                    for &ti in leaf {
+                        let lt = &tris[ti as usize];
+                        let hit_bb = if uniform {
+                            ray_hits_aabb_preshifted(p_lo, p_hi, inv_dir, &lt.aabb)
+                        } else {
+                            ray_hits_aabb_padded(p, inv_dir, &lt.aabb, aabb_ray_pad(&lt.aabb))
+                        };
+                        if !hit_bb {
+                            continue;
+                        }
+                        match ray_tri_intersect(p, ray_dir, lt.v[0], lt.v[1], lt.v[2]) {
+                            RayHit::Hit => hits += 1,
+                            RayHit::Graze => return false,
+                            RayHit::Miss => {}
+                        }
                     }
-                    match ray_tri_intersect(p, ray_dir, lt.v[0], lt.v[1], lt.v[2]) {
-                        RayHit::Hit => hits += 1,
-                        RayHit::Graze => return false,
-                        RayHit::Miss => {}
-                    }
-                }
-                true
-            });
+                    true
+                },
+            );
             if completed {
                 return (hits & 1) == 1;
             }
@@ -7696,6 +7704,29 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_parity_retries_grazing_rays_before_requesting_the_full_solid() {
+        let bounds = Aabb { min: Vec3::splat(-1.0), max: Vec3::splat(1.0) };
+        let [(first, _), (second, _)] = INSIDE_RAYS;
+        let dx = Vec3::X * 0.05;
+        let dy = Vec3::Y * 0.05;
+        let corner = |p| Tri::from_verts(p, p + dx, p + dy).expect("nondegenerate corner");
+        let face = Tri::from_verts(second - dx - dy, second + dx, second + dy)
+            .expect("nondegenerate face");
+
+        // The first ray meets a vertex. The second hits the interior of a face.
+        let tris = [corner(first), face];
+        let patch = TriBvh::build(&tris).into_partial(bounds);
+        assert!(patch.point_inside(&tris, Vec3::ZERO));
+        assert!(!patch.needed_fallback.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Both rays meet vertices. A partial tree cannot decide the winding number.
+        let tris = [corner(first), corner(second)];
+        let patch = TriBvh::build(&tris).into_partial(bounds);
+        assert!(!patch.point_inside(&tris, Vec3::ZERO));
+        assert!(patch.needed_fallback.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
     #[test]
     fn triangle_projections_match_scalar_dot_bits() {
