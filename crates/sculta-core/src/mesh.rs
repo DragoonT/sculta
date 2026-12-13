@@ -1905,9 +1905,9 @@ impl PolyMesh {
     }
 }
 
-struct WeldRemap {
-    verts: Vec<Vec3>,
-    remap: Vec<usize>,
+pub(crate) struct WeldRemap {
+    pub(crate) verts: Vec<Vec3>,
+    pub(crate) remap: Vec<usize>,
     #[cfg(test)]
     index_attempts: usize,
     #[cfg(test)]
@@ -1993,7 +1993,7 @@ impl WeldIndex {
     }
 }
 
-fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
+pub(crate) fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
     let nv = verts.len();
     let tol_sq = tol * tol;
     // Inline `x` into sort key so 99% of sort comparisons avoid indirect `verts[idx]` cache misses.
