@@ -65,6 +65,22 @@ EOF
 
 ---
 
+### Optional native JPEG previews
+
+For smaller shaded previews, build the CLI and MCP server with a C11 compiler
+on macOS or Linux (ARM64 or x86-64). The build uses the included
+[fastlibjpeg source](crates/sculta-core/vendor/fastlibjpeg/README.md).
+
+```bash
+cargo build --locked --release --features jpeg -p sculta-cli -p sculta-mcp
+echo 'part = sphere(1)' | ./target/release/sculta render --out preview.jpg --view iso
+```
+
+Use `.jpg` or `.jpeg` in CLI preview paths, MCP `eval.out` or MCP `export`.
+MCP returns the same bytes inline as `image/jpeg`. JPEG uses quality 85 and
+4:2:0 chroma subsampling. Choose `.png` for lossless edges and labels.
+Default builds and WebAssembly retain the existing PNG renderer.
+
 ## For AI Agents
 
 Sculta is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, or **GBNF constrained decoding**:

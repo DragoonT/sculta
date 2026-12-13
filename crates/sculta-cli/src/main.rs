@@ -1,5 +1,6 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 
+use sculta_core::render::{render_view_bytes, PreviewFormat};
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
@@ -28,16 +29,18 @@ fn write_stdout_line(line: &str) -> bool {
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
 
+const IMAGE: &str = if PreviewFormat::JPEG_ENABLED { "PNG|JPG|JPEG" } else { "PNG" };
+
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render {IMAGE}] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) {IMAGE} [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
         ),
         "draw" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render {IMAGE}] {PREVIEW_OPTIONS} [file|-]"
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
@@ -61,10 +64,10 @@ fn print_help() {
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
-           --out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.\n\
-           --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
+           --out, -o FILE        Write a mesh or {IMAGE}. Repeat or separate paths with commas for eval and lint.\n\
+           --render {IMAGE}          Render studio preview (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
-           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --size PX             Preview image size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
@@ -419,7 +422,7 @@ fn main() {
             }
             "--render" => {
                 if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --render requires PNG path");
+                    eprintln!("ERR: --render requires {IMAGE} path");
                     process::exit(2);
                 }
                 render_path = Some(PathBuf::from(&args[i + 1]));
@@ -577,8 +580,13 @@ fn main() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
-    if let Some(ref png) = render_path {
-        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    if let Some(ref path) = render_path {
+        if PreviewFormat::from_path(path).is_none() {
+            let flag = if is_render_cmd { "--out" } else { "--render" };
+            let extra = if PreviewFormat::JPEG_ENABLED { " or a .jpg/.jpeg path" } else { "" };
+            eprintln!("ERR: {flag} expects a .png path{extra} (got '{}')", path.display());
+            process::exit(2);
+        }
     }
     if let Some(ref svg) = draw_path {
         require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
@@ -651,14 +659,15 @@ fn main() {
                 process::exit(1);
             };
             for out in out_paths.iter().chain(render_path.iter()) {
-                if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                if let Some(format) = PreviewFormat::from_path(out) {
+                    let mesh = if export_scene { scene.merged_scene_mesh() } else { scene.merged_mesh(None) }
+                        .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
                     let res = if let Some(ref path) = camera_path {
-                        camera::render(&scene, export_scene, path, out)
-                    } else if export_scene {
-                        scene.render_preview_scene_view(out, render_size, &render_view)
+                        camera::render(&mesh, path, format)
                     } else {
-                        scene.render_preview_view(out, None, render_size, &render_view)
-                    };
+                        render_view_bytes(&mesh, render_size, &render_view, format)
+                    }
+                    .and_then(|bytes| std::fs::write(out, bytes).map_err(|e| format!("write {}: {e}", out.display())));
                     if let Err(e) = res {
                         fail_output(format!("render failed: {e}"));
                     }
@@ -748,8 +757,7 @@ fn main() {
     }
 }
 
-/// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always
-/// gets PNG bytes and the draw path always gets SVG, whatever the file is called.
+/// Exit with a usage error unless `path` ends in `.{ext}` (any case).
 fn require_extension(flag: &str, path: &Path, ext: &str) {
     if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
         eprintln!("ERR: {flag} expects a .{ext} path (got '{}')", path.display());

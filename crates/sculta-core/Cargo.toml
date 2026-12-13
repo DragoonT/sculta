@@ -13,3 +13,9 @@ smallvec = { version = "1.16", features = ["serde"] }
 
 [lints]
 workspace = true
+
+[features]
+jpeg = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }

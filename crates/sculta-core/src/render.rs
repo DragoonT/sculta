@@ -16,6 +16,8 @@ use std::path::Path;
 mod blend;
 mod camera;
 mod checksum;
+#[cfg(fastlibjpeg)]
+mod jpeg;
 pub use camera::Camera;
 use camera::Frame;
 
@@ -1122,23 +1124,60 @@ pub struct PreviewOptions {
     pub hide_labels: bool,
 }
 
-fn render_views_to_png(
-    mesh: &PolyMesh,
-    size: usize,
-    views: &[ViewSpec<'_>],
-    options: PreviewOptions,
-) -> Result<Vec<u8>, String> {
-    render_framebuffer(mesh, size, size, views, options, None)
+/// Available preview codecs. Explicit PNG entry points always remain lossless.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewFormat {
+    Png,
+    #[cfg(fastlibjpeg)]
+    Jpeg,
+}
+
+impl PreviewFormat {
+    pub const JPEG_ENABLED: bool = cfg!(fastlibjpeg);
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?;
+        if ext.eq_ignore_ascii_case("png") {
+            return Some(Self::Png);
+        }
+        #[cfg(fastlibjpeg)]
+        if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            return Some(Self::Jpeg);
+        }
+        None
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            #[cfg(fastlibjpeg)]
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// Actual width and height of a square named view.
+pub fn preview_size(size: usize) -> usize {
+    size.clamp(128, 2048)
 }
 
 /// Render one explicitly framed view. The camera's vertical span or field of
 /// view stays fixed when the aspect ratio changes.
 pub fn render_camera_png_bytes(mesh: &PolyMesh, camera: &Camera) -> Result<Vec<u8>, String> {
+    render_camera_bytes(mesh, camera, PreviewFormat::Png)
+}
+
+/// Render a camera frame with the requested encoding.
+pub fn render_camera_bytes(
+    mesh: &PolyMesh,
+    camera: &Camera,
+    format: PreviewFormat,
+) -> Result<Vec<u8>, String> {
     let frame = Frame::new(camera, mesh)?;
     let clipped = frame.clip(mesh);
     let vp = (0, 0, camera.width as i32, camera.height as i32);
     render_framebuffer(clipped.as_ref().unwrap_or(mesh), camera.width, camera.height,
-        &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame))
+        &[("", frame.axes, vp)], PreviewOptions::default(), Some(&frame), format)
 }
 
 fn render_framebuffer(
@@ -1148,6 +1187,7 @@ fn render_framebuffer(
     views: &[ViewSpec<'_>],
     options: PreviewOptions,
     frame: Option<&Frame>,
+    format: PreviewFormat,
 ) -> Result<Vec<u8>, String> {
     if frame.is_none() && (mesh.faces.is_empty() || mesh.verts.is_empty()) {
         return Err("cannot render empty mesh".into());
@@ -1492,7 +1532,11 @@ fn render_framebuffer(
             }
         }
 
-        Ok(encode_png(&fb))
+        match format {
+            PreviewFormat::Png => Ok(encode_png(&fb)),
+            #[cfg(fastlibjpeg)]
+            PreviewFormat::Jpeg => jpeg::encode(&fb),
+        }
     })
 }
 
@@ -1523,13 +1567,6 @@ fn quad_panel_edge_on(a: f64, b: f64) -> bool {
 /// (labelled ISO-B/-L/-F) instead (#462). Balanced parts keep F/R/T/ISO.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
     render_view_png_with_options(mesh, size, "quad", PreviewOptions::default())
-}
-
-fn render_quad(mesh: &PolyMesh, size: usize, options: PreviewOptions) -> Result<Vec<u8>, String> {
-    let bb = mesh.aabb();
-    let extents = if bb.is_valid() { bb.size() } else { Vec3::ZERO };
-    let views = quad_view_specs(extents, size);
-    render_views_to_png(mesh, size, &views, options)
 }
 
 /// The four quad panels for a part with `extents`, at total `size` pixels:
@@ -1596,46 +1633,43 @@ pub fn render_view_png_with_options(
     view: &str,
     options: PreviewOptions,
 ) -> Result<Vec<u8>, String> {
-    let size = size.clamp(128, 2048);
+    render_view(mesh, size, view, options, PreviewFormat::Png)
+}
+
+/// Render a named view directly from the opaque RGB framebuffer.
+pub fn render_view_bytes(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    format: PreviewFormat,
+) -> Result<Vec<u8>, String> {
+    render_view(mesh, size, view, PreviewOptions::default(), format)
+}
+
+fn render_view(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+    format: PreviewFormat,
+) -> Result<Vec<u8>, String> {
+    let size = preview_size(size);
     let vp = (0, 0, size as i32, size as i32);
+    let render = |views: &[ViewSpec<'_>]| {
+        render_framebuffer(mesh, size, size, views, options, None, format)
+    };
     match view.to_ascii_lowercase().as_str() {
-        "quad" | "all" => render_quad(mesh, size, options),
-        "front" | "f" => render_views_to_png(
-            mesh,
-            size,
-            &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "back" | "b" => render_views_to_png(
-            mesh,
-            size,
-            &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "right" | "r" => render_views_to_png(
-            mesh,
-            size,
-            &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "left" | "l" => render_views_to_png(
-            mesh,
-            size,
-            &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
-            options,
-        ),
-        "top" | "t" => render_views_to_png(
-            mesh,
-            size,
-            &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
-            options,
-        ),
-        "iso" | "hero" => render_views_to_png(
-            mesh,
-            size,
-            &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
-            options,
-        ),
+        "quad" | "all" => {
+            let bb = mesh.aabb();
+            let extents = if bb.is_valid() { bb.size() } else { Vec3::ZERO };
+            render(&quad_view_specs(extents, size))
+        }
+        "front" | "f" => render(&[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)]),
+        "back" | "b" => render(&[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)]),
+        "right" | "r" => render(&[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)]),
+        "left" | "l" => render(&[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)]),
+        "top" | "t" => render(&[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)]),
+        "iso" | "hero" => render(&[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)]),
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
         )),

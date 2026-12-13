@@ -247,7 +247,7 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    // --render always writes PNG and --draw always writes SVG, so any other name is a usage error.
+    // Reject unsupported extensions before writing any files.
     let cases: Vec<(Vec<String>, &str, &str)> = vec![
         (vec!["eval".into(), "--render".into(), p("shot.jpg")], "--render expects a .png path", "shot.jpg"),
         (vec!["eval".into(), "--render".into(), p("shot")], "--render expects a .png path", "shot"),
@@ -257,11 +257,26 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
         (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg path", "d.png"),
     ];
     for (args, msg, file) in cases {
+        if file.ends_with(".jpg") && sculta_core::render::PreviewFormat::JPEG_ENABLED {
+            continue;
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).chain(["-"]).collect();
         let (code, _, stderr) = run_sculta(&args, "a = box(1, 1, 1)\n");
         assert_eq!(code, 2, "{args:?}: stderr={stderr}");
         assert!(stderr.contains(msg), "{args:?}: stderr={stderr}");
         assert!(!dir.join(file).exists(), "{args:?} still wrote {file}");
+    }
+
+    if sculta_core::render::PreviewFormat::JPEG_ENABLED {
+        for args in [
+            vec!["eval", "--render", &p("shot.jpg"), "-"],
+            vec!["render", "--out", &p("r.JPEG"), "-"],
+        ] {
+            let (code, _, stderr) = run_sculta(&args, "a = box(1,1,1)\n");
+            assert_eq!(code, 0, "{stderr}");
+            let bytes = std::fs::read(args[2]).unwrap();
+            assert!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]));
+        }
     }
 
     // The matching extension is accepted in any case.

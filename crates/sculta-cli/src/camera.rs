@@ -1,19 +1,13 @@
-use sculta_core::render::{render_camera_png_bytes, Camera};
-use sculta_core::{Scene, SceneError};
+use sculta_core::render::{render_camera_bytes, Camera, PreviewFormat};
+use sculta_core::PolyMesh;
 use std::fs;
 use std::path::Path;
 
-pub fn render(scene: &Scene, all: bool, path: &Path, png: &Path) -> Result<(), SceneError> {
+pub fn render(mesh: &PolyMesh, path: &Path, format: PreviewFormat) -> Result<Vec<u8>, String> {
     let camera: Camera = serde_json::from_slice(
         &fs::read(path)
-            .map_err(|e| SceneError::OpFailed(format!("read {}: {e}", path.display())))?,
+            .map_err(|e| format!("read {}: {e}", path.display()))?,
     )
-    .map_err(|e| SceneError::OpFailed(format!("camera {}: {e}", path.display())))?;
-    let mesh = if all {
-        scene.merged_scene_mesh()?
-    } else {
-        scene.merged_mesh(None)?
-    };
-    let image = render_camera_png_bytes(&mesh, &camera).map_err(SceneError::OpFailed)?;
-    fs::write(png, image).map_err(|e| SceneError::OpFailed(format!("write {}: {e}", png.display())))
+    .map_err(|e| format!("camera {}: {e}", path.display()))?;
+    render_camera_bytes(mesh, &camera, format)
 }
