@@ -22,6 +22,35 @@ fn parse_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
 }
 
 #[test]
+fn weighted_corner_normals_distinguish_edges_from_polygon_diagonals() {
+    let normals = |second: usize, tag: Option<&str>| {
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::X + Vec3::Y,
+            Vec3::Y,
+            Vec3::new(-1.0, 0.0, 0.0005),
+        ];
+        // The slight tilt keeps both faces within the coplanar threshold.
+        mesh.add_face(smallvec::smallvec![0, second, 4], 1, tag);
+        mesh.add_face(smallvec::smallvec![0, 1, 2, 3], 2, None);
+        let (normals, offsets) = mesh.compute_corner_normals_flat();
+        assert_eq!(offsets, [0, 3, 7]);
+        normals
+    };
+
+    // Vertex 1 belongs only to the quad. Its normal should tilt only when
+    // the triangle shares the closing edge and has the same bevel status.
+    let edge = normals(3, None);
+    assert!(edge[4].x > 1e-5);
+    assert_eq!(edge[0], edge[3]);
+    assert_eq!(edge[1], edge[6]);
+    assert_eq!(normals(2, None)[4], Vec3::Z);
+    assert_eq!(normals(3, Some("bevel"))[4], Vec3::Z);
+}
+
+#[test]
 fn test_zero_length_normals_repaired_and_shifted_newell_accurate() {
     // Box far from origin with an intentional collinear stitch triangle attached
     let mut mesh = make_box(1.0, 1.0, 1.0, 1);

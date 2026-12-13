@@ -876,12 +876,40 @@ impl PolyMesh {
             vec![false; nf]
         };
 
+        // Store incident (face, global corner) pairs in face order. Both the coplanar
+        // flood fill and the shading pass need this order for reproducible sums.
+        let nv = self.verts.len();
+        let mut v_ptr = vec![0u32; nv + 1];
+        for f in &self.faces {
+            for &vi in &f.verts {
+                if vi < nv {
+                    v_ptr[vi + 1] += 1;
+                }
+            }
+        }
+        for i in 0..nv {
+            v_ptr[i + 1] += v_ptr[i];
+        }
+        let mut v_fill = v_ptr.clone();
+        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
+        for (fi, f) in self.faces.iter().enumerate() {
+            let base = face_offsets[fi];
+            for (ci, &vi) in f.verts.iter().enumerate() {
+                if vi < nv {
+                    let slot = v_fill[vi] as usize;
+                    v_inc[slot] = (fi as u32, (base + ci) as u32);
+                    v_fill[vi] += 1;
+                }
+            }
+        }
+
+        let incident = |vi: usize| &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
+        let mut shared_groups = None;
+
         // Group edge-connected coplanar faces (`dihedral < ~0.08°`) with matching bevel-ness so
         // boolean triangulation into uneven sliver triangles never skews planar CAD shading normals.
         let (face_eff_n, face_eff_area): (Vec<Vec3>, Vec<f64>) =
             if self.weighted_normals && cos_thresh.is_some() && nf > 0 {
-                // Shading only needs incident faces, not directed edge counts.
-                let edge_faces = self.collect_edge_faces(total_corners, |_, _| {});
                 let mut cid = vec![usize::MAX; nf];
                 let mut c_area: Vec<f64> = Vec::new();
                 let mut c_nrm: Vec<Vec3> = Vec::new();
@@ -910,14 +938,29 @@ impl PolyMesh {
                         let verts = &self.faces[cur].verts;
                         let m = verts.len();
                         for i in 0..m {
-                            let ek = edge_key(verts[i], verts[(i + 1) % m]);
-                            if let Some(inc) = edge_faces.get(&ek) {
-                                for &nb in inc {
-                                    if cid[nb] == usize::MAX
-                                        && is_bevel_face[nb] == bev_seed
-                                        && face_n[nb].len_sq() > 1e-18
-                                        && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
-                                    {
+                            let (u, v) = (verts[i], verts[(i + 1) % m]);
+                            if u == v {
+                                continue;
+                            }
+                            // Scan the smaller endpoint fan in face order. The other
+                            // vertex must be adjacent, since it could lie on a diagonal.
+                            let (fan, other) = if incident(u).len() <= incident(v).len() {
+                                (incident(u), v)
+                            } else {
+                                (incident(v), u)
+                            };
+                            for &(nb, corner) in fan {
+                                let nb = nb as usize;
+                                if cid[nb] == usize::MAX
+                                    && is_bevel_face[nb] == bev_seed
+                                    && face_n[nb].len_sq() > 1e-18
+                                    && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
+                                {
+                                    let ring = &self.faces[nb].verts;
+                                    let at = corner as usize - face_offsets[nb];
+                                    let prev = if at == 0 { ring.len() - 1 } else { at - 1 };
+                                    let next = if at + 1 == ring.len() { 0 } else { at + 1 };
+                                    if ring[prev] == other || ring[next] == other {
                                         cid[nb] = id;
                                         queue.push(nb);
                                     }
@@ -934,36 +977,15 @@ impl PolyMesh {
                 }
                 let eff_n = (0..nf).map(|fi| c_nrm[cid[fi]]).collect();
                 let eff_a = (0..nf).map(|fi| c_area[cid[fi]]).collect();
+                if c_area.len() < nf {
+                    // The last (group, output corner) at each vertex. Meshes with
+                    // only singleton groups have no shared results to cache.
+                    shared_groups = Some((cid, vec![(usize::MAX, 0usize); nv]));
+                }
                 (eff_n, eff_a)
             } else {
                 (face_n, raw_area.clone())
             };
-
-        // Flat CSR vertex -> incident `(face_idx, global_corner_idx)` table (2 allocations vs V Vecs).
-        let nv = self.verts.len();
-        let mut v_ptr = vec![0u32; nv + 1];
-        for f in &self.faces {
-            for &vi in &f.verts {
-                if vi < nv {
-                    v_ptr[vi + 1] += 1;
-                }
-            }
-        }
-        for i in 0..nv {
-            v_ptr[i + 1] += v_ptr[i];
-        }
-        let mut v_fill = v_ptr.clone();
-        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
-        for (fi, f) in self.faces.iter().enumerate() {
-            let base = face_offsets[fi];
-            for (ci, &vi) in f.verts.iter().enumerate() {
-                if vi < nv {
-                    let slot = v_fill[vi] as usize;
-                    v_inc[slot] = (fi as u32, (base + ci) as u32);
-                    v_fill[vi] += 1;
-                }
-            }
-        }
 
         // Precompute `(area * opening_angle) * face_eff_n` once per corner instead of `valence` times!
         let mut corner_weighted_n = vec![Vec3::ZERO; total_corners];
@@ -982,26 +1004,30 @@ impl PolyMesh {
                 } else {
                     1.0
                 };
-                for ci in 0..k {
-                    let mut w = w_base;
-                    if k >= 3 {
-                        let p = self.verts[f.verts[ci]];
-                        let prev = self.verts[f.verts[(ci + k - 1) % k]];
-                        let next = self.verts[f.verts[(ci + 1) % k]];
-                        let e1 = (prev - p).normalized();
-                        let e2 = (next - p).normalized();
-                        let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
-                        w *= ang;
-                    }
-                    corner_weighted_n[base + ci] = fn0 * w;
+                // A valid face has at least three vertices. Each outgoing unit
+                // edge becomes the reversed incoming edge at the next corner.
+                let weighted = |incoming: Vec3, outgoing: Vec3| {
+                    let angle = incoming.dot(outgoing).clamp(-1.0, 1.0).acos().max(1e-4);
+                    fn0 * (w_base * angle)
+                };
+                let mut p = self.verts[f.verts[0]];
+                let closing = (p - self.verts[f.verts[k - 1]]).normalized();
+                let mut incoming = -closing;
+                for (ci, &next) in f.verts[1..].iter().enumerate() {
+                    let q = self.verts[next];
+                    let outgoing = (q - p).normalized();
+                    corner_weighted_n[base + ci] = weighted(incoming, outgoing);
+                    incoming = -outgoing;
+                    p = q;
                 }
+                corner_weighted_n[base + k - 1] = weighted(incoming, closing);
             }
         }
 
         let incident_fallback = |vi: usize| -> Vec3 {
             let mut acc = Vec3::ZERO;
             if vi < nv {
-                for &(nfi_u32, _) in &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize] {
+                for &(nfi_u32, _) in incident(vi) {
                     let nfi = nfi_u32 as usize;
                     if fn_valid[nfi] {
                         acc += face_eff_n[nfi] * raw_area[nfi];
@@ -1020,7 +1046,17 @@ impl PolyMesh {
                 if let Some(ct) = cos_thresh {
                     let thresh = ct - 1e-6;
                     if fn0_valid && vi < nv {
-                        let inc = &v_inc[v_ptr[vi] as usize..v_ptr[vi + 1] as usize];
+                        // Within a group the reference normal is identical, so the
+                        // same vertex selects and sums exactly the same contributions.
+                        if let Some((groups, last)) = &mut shared_groups {
+                            let (group, corner) = last[vi];
+                            if group == groups[fi] {
+                                flat.push(flat[corner]);
+                                continue;
+                            }
+                            last[vi] = (groups[fi], flat.len());
+                        }
+                        let inc = incident(vi);
                         let (mut max_primary_area, mut max_any_area) = (0.0f64, 0.0f64);
                         if self.weighted_normals {
                             for &(nfi_u32, _) in inc {
