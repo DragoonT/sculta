@@ -399,6 +399,45 @@ fn tri_plane_interval(v: &[Vec3; 3], d: [f64; 3], dir: Vec3) -> Option<(f64, f64
     if any { Some((lo, hi)) } else { None }
 }
 
+/// Project onto one axis, preserving `Vec3::dot`'s operation order at plane boundaries.
+#[inline]
+fn project_vertices(v: &[Vec3; 3], axis: Vec3) -> [f64; 3] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::{vaddq_f64, vgetq_lane_f64, vld3q_f64, vmulq_n_f64};
+
+        // SAFETY: Vec3 is repr(C) with three contiguous f64 fields. LD3 reads
+        // the first two vertices and deinterleaves them into x, y and z pairs.
+        let p = unsafe { vld3q_f64(v.as_ptr().cast()) };
+        // SAFETY: NEON is enabled. Keep multiplication separate from addition.
+        let x = unsafe { vmulq_n_f64(p.0, axis.x) };
+        // SAFETY: NEON is enabled.
+        let y = unsafe { vmulq_n_f64(p.1, axis.y) };
+        // SAFETY: NEON is enabled.
+        let z = unsafe { vmulq_n_f64(p.2, axis.z) };
+        // SAFETY: NEON is enabled.
+        let xy = unsafe { vaddq_f64(x, y) };
+        // SAFETY: NEON is enabled.
+        let dot = unsafe { vaddq_f64(xy, z) };
+        // SAFETY: NEON is enabled and both lane indices are in range.
+        let a = unsafe { vgetq_lane_f64::<0>(dot) };
+        // SAFETY: NEON is enabled and lane 1 exists.
+        let b = unsafe { vgetq_lane_f64::<1>(dot) };
+        [a, b, axis.dot(v[2])]
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        v.map(|p| axis.dot(p))
+    }
+}
+
+/// Evaluate all three comparisons together to avoid branching per vertex.
+#[inline]
+fn separated_by_plane([a, b, c]: [f64; 3]) -> bool {
+    ((a > PLANE_EPS) & (b > PLANE_EPS) & (c > PLANE_EPS))
+        | ((a < -PLANE_EPS) & (b < -PLANE_EPS) & (c < -PLANE_EPS))
+}
+
 /// Fast 2D Separating Axis Test for two coplanar triangles sharing normal `n`.
 #[inline]
 fn coplanar_tris_overlap(ta: &Tri, tb: &Tri) -> bool {
@@ -1033,6 +1072,32 @@ fn extract_tris(
 /// end points a segment keeps are then built in 3D by [`plane_meet_point`].
 #[inline]
 fn plane_meet_extent(d: [f64; 3], pv: [f64; 3]) -> Option<(f64, u8, f64, u8)> {
+    if (d[0].abs() > PLANE_EPS) & (d[1].abs() > PLANE_EPS) & (d[2].abs() > PLANE_EPS) {
+        // With no vertex on the plane, either zero or two edges cross it.
+        // In cyclic order the first crossing is 01 or 12, the last 12 or 20.
+        let [a, b, c] = d.map(f64::is_sign_negative);
+        if (a == b) & (b == c) {
+            return None;
+        }
+        let i = usize::from(a == b);
+        let (j, k) = if a == c { (1, 2) } else { (2, 0) };
+        let cross = |u: usize, v: usize| pv[u] + (pv[v] - pv[u]) * (d[u] / (d[u] - d[v]));
+        let x = cross(i, i + 1);
+        let y = cross(j, k);
+        if x.is_finite() && y.is_finite() {
+            // Strict comparisons retain the first edge for ties, including signed zero.
+            let first = (x, 3 + i as u8);
+            let last = (y, 3 + j as u8);
+            let lo = if y < x { last } else { first };
+            let hi = if y > x { last } else { first };
+            return Some((lo.0, lo.1, hi.0, hi.1));
+        }
+    }
+
+    plane_meet_extent_general(d, pv)
+}
+
+fn plane_meet_extent_general(d: [f64; 3], pv: [f64; 3]) -> Option<(f64, u8, f64, u8)> {
     let mut lo = (f64::INFINITY, 0u8);
     let mut hi = (f64::NEG_INFINITY, 0u8);
     for i in 0..3 {
@@ -1141,8 +1206,8 @@ fn arrangement_segments(
     coplanar_cands.clear();
     for &ci in cands {
         let tb = &other_tris[ci as usize];
-        let d = [tb.v[0], tb.v[1], tb.v[2]].map(|p| t.normal.dot(p) - t.w);
-        if d.iter().all(|&x| x > PLANE_EPS) || d.iter().all(|&x| x < -PLANE_EPS) {
+        let d = project_vertices(&tb.v, t.normal).map(|x| x - t.w);
+        if separated_by_plane(d) {
             continue;
         }
         if t.normal.dot(tb.normal).abs() > 1.0 - 1e-6 {
@@ -1154,8 +1219,8 @@ fn arrangement_segments(
             }
             continue;
         }
-        let e = [t.v[0], t.v[1], t.v[2]].map(|p| tb.normal.dot(p) - tb.w);
-        if e.iter().all(|&x| x > PLANE_EPS) || e.iter().all(|&x| x < -PLANE_EPS) {
+        let e = project_vertices(&t.v, tb.normal).map(|x| x - tb.w);
+        if separated_by_plane(e) {
             continue;
         }
         let dir = t.normal.cross(tb.normal);
@@ -1165,10 +1230,10 @@ fn arrangement_segments(
             return false;
         }
         let dir = dir / dl;
-        let Some((alo, alr, ahi, ahr)) = plane_meet_extent(e, t.v.map(|p| dir.dot(p))) else {
+        let Some((alo, alr, ahi, ahr)) = plane_meet_extent(e, project_vertices(&t.v, dir)) else {
             continue;
         };
-        let Some((blo, blr, bhi, bhr)) = plane_meet_extent(d, tb.v.map(|p| dir.dot(p))) else {
+        let Some((blo, blr, bhi, bhr)) = plane_meet_extent(d, project_vertices(&tb.v, dir)) else {
             continue;
         };
         // Overlap of the two extents; each end point is built from whichever triangle bounds it.
@@ -7631,6 +7696,45 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triangle_projections_match_scalar_dot_bits() {
+        let v = [
+            Vec3::new(1.0 + f64::EPSILON, -1.0, PLANE_EPS),
+            Vec3::new(-1.0e120, 1.0e120, -PLANE_EPS),
+            Vec3::new(-0.0, 0.0, -0.0),
+        ];
+        for axis in [Vec3::Z, -Vec3::X, Vec3::new(1.0 - f64::EPSILON, 1.0, 0.3)] {
+            for vertices in [v, [v[2], v[0], v[1]], [v[1], v[2], v[0]]] {
+                let expected = vertices.map(|p| axis.dot(p).to_bits());
+                assert_eq!(project_vertices(&vertices, axis).map(f64::to_bits), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn plane_crossings_match_general_scan_at_tolerance_and_ties() {
+        let outside = f64::from_bits(PLANE_EPS.to_bits() + 1);
+        let samples = [-2.0, -outside, -PLANE_EPS, -0.0, 0.0, PLANE_EPS, outside, 3.0];
+        for a in samples {
+            for b in samples {
+                for c in samples {
+                    let d = [a, b, c];
+                    let separated = d.iter().all(|&x| x > PLANE_EPS)
+                        || d.iter().all(|&x| x < -PLANE_EPS);
+                    assert_eq!(separated_by_plane(d), separated);
+                    for pv in [[2.5, -1.0, 0.3], [-1.0, 3.0, 2.0], [4.0; 3], [-0.0, 0.0, -0.0]] {
+                        let bits = |(x, i, y, j): (f64, u8, f64, u8)| (x.to_bits(), i, y.to_bits(), j);
+                        assert_eq!(
+                            plane_meet_extent(d, pv).map(bits),
+                            plane_meet_extent_general(d, pv).map(bits),
+                            "d={d:?}, pv={pv:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn arrangement_preserves_boundary_order_after_a_failed_split() {
