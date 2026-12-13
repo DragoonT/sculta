@@ -62,50 +62,26 @@ impl BvhNode4 {
     }
 }
 
-#[inline]
-fn next_up_f32(f: f32) -> f32 {
-    if f.is_nan() || f == f32::INFINITY {
-        return f;
-    }
-    if f == f32::NEG_INFINITY {
-        return f32::MIN;
-    }
-    if f == 0.0 {
-        return f32::from_bits(1);
-    }
-    let bits = f.to_bits();
-    if f > 0.0 {
-        f32::from_bits(bits + 1)
-    } else {
-        f32::from_bits(bits - 1)
-    }
-}
-
-#[inline]
-fn next_down_f32(f: f32) -> f32 {
-    -next_up_f32(-f)
-}
-
-/// Outward-round `v` toward `-infinity` in `f32`: `(f64_to_f32_down(v) as f64) <= v` for all finite `v`.
+/// Round toward negative infinity, preserving exactly representable values.
 #[inline]
 pub fn f64_to_f32_down(v: f64) -> f32 {
-    let f = v as f32;
-    if (f as f64) > v {
-        next_down_f32(f)
-    } else {
-        f
-    }
+    -f64_to_f32_up(-v)
 }
 
-/// Outward-round `v` toward `+infinity` in `f32`: `(f64_to_f32_up(v) as f64) >= v` for all finite `v`.
+/// Round toward positive infinity, preserving exactly representable values.
 #[inline]
 pub fn f64_to_f32_up(v: f64) -> f32 {
     let f = v as f32;
-    if (f as f64) < v {
-        next_up_f32(f)
+    let bits = f.to_bits();
+    // Only use the adjacent value when the cast undershot. That rules out NaN,
+    // +infinity and -0 (a negative input rounded to -0 already rounded up).
+    // This also handles -infinity from overflow and +0 from underflow.
+    let next = if f.is_sign_negative() {
+        bits.wrapping_sub(1)
     } else {
-        f
-    }
+        bits.wrapping_add(1)
+    };
+    f32::from_bits(if (f as f64) < v { next } else { bits })
 }
 
 #[inline]
@@ -118,6 +94,33 @@ fn coords_fit_f32(v: Vec3) -> bool {
 #[inline]
 fn aabb_fits_f32(bb: &Aabb) -> bool {
     bb.is_valid() && coords_fit_f32(bb.min) && coords_fit_f32(bb.max)
+}
+
+/// Each internal level quarters the primitive count (rounding up). With u32
+/// indices there are at most 16 levels, each leaving up to three siblings
+/// pending in depth-first order. The initial entry is the root at index 0.
+struct NodeStack {
+    nodes: [u32; 48],
+    len: usize,
+}
+
+impl NodeStack {
+    #[inline]
+    fn root() -> Self {
+        Self { nodes: [0; 48], len: 1 }
+    }
+
+    #[inline]
+    fn push(&mut self, node: u32) {
+        self.nodes[self.len] = node;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u32> {
+        self.len = self.len.checked_sub(1)?;
+        Some(self.nodes[self.len])
+    }
 }
 
 /// Flat 4-wide SoA Bounding Volume Hierarchy over indexed primitives.
@@ -166,8 +169,15 @@ impl Bvh4 {
         }
         let mut indices: Vec<u32> = (0..len as u32).collect();
         let mut nodes: Vec<BvhNode4> = Vec::with_capacity(len / 8 + 2);
-        let (_, root_aabb) =
-            Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &center_key_of);
+        // Reuse compact keys across both median splits at every level. Recomputing
+        // a triangle's center on every comparison repeatedly loads all its vertices.
+        // The root stores up to four primitives directly, without partitioning.
+        let centers: Vec<_> = if len > 4 {
+            (0..len).map(center_key_of).collect()
+        } else {
+            Vec::new()
+        };
+        let (_, root_aabb) = Self::build_rec(&mut nodes, &mut indices, 0, len, &aabb_of, &centers);
         let f32_dist_safe = aabb_fits_f32(&root_aabb);
         Self {
             nodes,
@@ -181,12 +191,12 @@ impl Bvh4 {
         indices: &mut [u32],
         start: usize,
         end: usize,
-        center_key_of: &impl Fn(usize) -> Vec3,
+        centers: &[Vec3],
     ) -> usize {
         let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         for &idx in &indices[start..end] {
-            let c = center_key_of(idx as usize);
+            let c = centers[idx as usize];
             cmin = cmin.min(c);
             cmax = cmax.max(c);
         }
@@ -200,8 +210,8 @@ impl Bvh4 {
         };
         let mid = start + (end - start) / 2;
         indices[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
-            let ca = center_key_of(a as usize);
-            let cb = center_key_of(b as usize);
+            let ca = centers[a as usize];
+            let cb = centers[b as usize];
             let (va, vb) = match axis {
                 0 => (ca.x, cb.x),
                 1 => (ca.y, cb.y),
@@ -228,50 +238,37 @@ impl Bvh4 {
         start: usize,
         end: usize,
         aabb_of: &impl Fn(usize) -> Aabb,
-        center_key_of: &impl Fn(usize) -> Vec3,
+        centers: &[Vec3],
     ) -> (u32, Aabb) {
         let node_idx = nodes.len() as u32;
         nodes.push(BvhNode4::EMPTY);
 
         let count = end - start;
-        let mut ranges: SmallVec<[(usize, usize); 4]> = SmallVec::new();
-        if count <= 4 {
-            for k in 0..count {
-                ranges.push((start + k, start + k + 1));
-            }
+        // Above four primitives, both halves have at least two entries.
+        let ends = if count <= 4 {
+            [start + 1, start + 2, start + 3, start + 4]
         } else {
-            let mid = Self::partition_2way(indices, start, end, center_key_of);
-            if mid - start >= 2 {
-                let lm = Self::partition_2way(indices, start, mid, center_key_of);
-                ranges.push((start, lm));
-                ranges.push((lm, mid));
-            } else {
-                ranges.push((start, mid));
-            }
-            if end - mid >= 2 {
-                let rm = Self::partition_2way(indices, mid, end, center_key_of);
-                ranges.push((mid, rm));
-                ranges.push((rm, end));
-            } else {
-                ranges.push((mid, end));
-            }
-        }
-
+            let mid = Self::partition_2way(indices, start, end, centers);
+            let lm = Self::partition_2way(indices, start, mid, centers);
+            let rm = Self::partition_2way(indices, mid, end, centers);
+            [lm, mid, rm, end]
+        };
         let mut node = BvhNode4::EMPTY;
         let mut union_bb = Aabb::empty();
-        for (lane, &(lo, hi)) in ranges.iter().enumerate() {
+        let mut lo = start;
+        for (lane, &hi) in ends[..count.min(4)].iter().enumerate() {
             let len = hi - lo;
             let child_bb = if len <= MAX_LEAF_SIZE {
                 node.child[lane] = lo as u32;
                 node.count[lane] = len as u32;
                 Self::range_aabb(indices, lo, hi, aabb_of)
             } else {
-                let (c_idx, c_bb) =
-                    Self::build_rec(nodes, indices, lo, hi, aabb_of, center_key_of);
+                let (c_idx, c_bb) = Self::build_rec(nodes, indices, lo, hi, aabb_of, centers);
                 node.child[lane] = c_idx;
                 node.count[lane] = 0;
                 c_bb
             };
+            lo = hi;
             node.set_bounds(lane, &child_bb);
             union_bb.min = union_bb.min.min(child_bb.min);
             union_bb.max = union_bb.max.max(child_bb.max);
@@ -315,8 +312,7 @@ impl Bvh4 {
         let qmin_z = F32x4::splat(f64_to_f32_down(qmin.z));
         let qmax_z = F32x4::splat(f64_to_f32_up(qmax.z));
 
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        stack.push(0);
+        let mut stack = NodeStack::root();
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
             let hit_mask = F32x4::load_slice(&node.max_x)
@@ -370,9 +366,8 @@ impl Bvh4 {
         if self.nodes.is_empty() {
             return true;
         }
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        let mut stack = NodeStack::root();
         if !self.f32_dist_safe || !coords_fit_f32(p_lo) || !coords_fit_f32(p_hi) {
-            stack.push(0);
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
                 for lane in 0..4 {
@@ -409,7 +404,6 @@ impl Bvh4 {
         let inv_dy_hi = F32x4::splat(f64_to_f32_up(inv_dir.y * (1.0 + 2.0e-6)));
         let inv_dz_hi = F32x4::splat(f64_to_f32_up(inv_dir.z * (1.0 + 2.0e-6)));
 
-        stack.push(0);
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
             let tx0 = (F32x4::load_slice(&node.min_x) - p_lo_x).max(zero) * inv_dx_lo;
@@ -767,6 +761,48 @@ fn ray_aabb_tmin_f64(origin: Vec3, dir: Vec3, bb: &Aabb, best_t: f64, pad: f64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outward_rounding_is_tight_at_float_boundaries() {
+        for f in [0.0f32, -0.0, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(f64_to_f32_down(f as f64).to_bits(), f.to_bits());
+            assert_eq!(f64_to_f32_up(f as f64).to_bits(), f.to_bits());
+        }
+        for (v, lo, hi) in [
+            (1e-300, 0.0, f32::from_bits(1)),
+            (1.0 + f64::EPSILON, 1.0, 1.0 + f32::EPSILON),
+            (1e60, f32::MAX, f32::INFINITY),
+        ] {
+            assert_eq!(f64_to_f32_down(v).to_bits(), lo.to_bits());
+            assert_eq!(f64_to_f32_up(v).to_bits(), hi.to_bits());
+            assert_eq!(f64_to_f32_down(-v).to_bits(), (-hi).to_bits());
+            assert_eq!(f64_to_f32_up(-v).to_bits(), (-lo).to_bits());
+        }
+    }
+
+    #[test]
+    fn tied_centers_visit_each_primitive_once_even_when_every_lane_hits() {
+        let bb = Aabb { min: Vec3::ZERO, max: Vec3::splat(1.0) };
+        for len in [0, 1, 2, 3, 4, 5, 16, 17, 65, 4097] {
+            let calls = std::cell::Cell::new(0);
+            let bvh = Bvh4::build(len, |_| bb, |_| {
+                calls.set(calls.get() + 1);
+                Vec3::ZERO
+            });
+            assert_eq!(calls.get(), if len > 4 { len } else { 0 });
+            let mut hits = Vec::new();
+            bvh.query_aabb(&bb, 0.0, &mut hits);
+            let mut ray_hits = Vec::new();
+            let dir = Vec3::splat(1.0);
+            assert!(bvh.traverse_pos_ray(-dir, -dir, dir, |leaf| {
+                ray_hits.extend_from_slice(leaf);
+                true
+            }));
+            assert_eq!(hits, ray_hits);
+            hits.sort_unstable();
+            assert!(hits.into_iter().eq(0..len as u32));
+        }
+    }
 
     #[test]
     fn outward_f32_rounding_encloses_exact_f64_across_scales() {
