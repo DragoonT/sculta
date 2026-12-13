@@ -2498,7 +2498,7 @@ fn pinched_vertex_count_faces<'a>(
             }
         }
     }
-    wedges.sort_unstable();
+    sort_by_vertex(&mut wedges, |wedge| wedge.0);
     let mut pinched = 0;
     let mut i = 0;
     while i < wedges.len() {
@@ -2732,7 +2732,7 @@ fn split_touching_solids(mesh: &mut PolyMesh) -> bool {
             keys.push((((lo as u64) << 32) | hi as u64, base[fi] + k as u32));
         }
     }
-    keys.sort_unstable();
+    sort_by_vertex(&mut keys, |(key, _)| (key >> 32) as usize);
     let he_verts = |h: u32| -> (usize, usize) {
         let fi = he_face[h as usize] as usize;
         let f = &mesh.faces[fi].verts;
@@ -3257,7 +3257,7 @@ fn unfold_coplanar_slivers(
                 edge_inc.push(((lo << 32) | hi, fi as u32, ei as u8));
             }
         }
-        edge_inc.sort_unstable();
+        sort_by_vertex(&mut edge_inc, |edge| (edge.0 >> 32) as usize);
         let has_edge = |u: usize, v: usize| -> bool {
             let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
             let ek = (lo << 32) | hi;
@@ -3473,7 +3473,7 @@ fn delaunay_flip_coplanar(mesh: &mut PolyMesh) -> bool {
             }
         }
     }
-    edge_inc.sort_unstable();
+    sort_by_vertex(&mut edge_inc, |edge| (edge.0 >> 32) as usize);
 
     let n_he = nf * 3;
     let mut twin: Vec<u32> = vec![u32::MAX; n_he];
@@ -3961,7 +3961,7 @@ fn count_bad_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
             }
         }
     }
-    sort_edge_keys(&mut edges, 32);
+    sort_by_vertex(&mut edges, |key| (key >> 32) as usize);
     let mut bad = 0usize;
     let mut i = 0;
     let m = edges.len();
@@ -3999,7 +3999,8 @@ fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
         let idx_sign = ((idx as u32) << 1) | if sign > 0 { 1 } else { 0 };
         entries.push(([key[0] as u32, key[1] as u32, key[2] as u32], idx_sign));
     }
-    entries.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| (x.1 >> 1).cmp(&(y.1 >> 1))));
+    // The low sign bit cannot affect order because each face index occurs once.
+    sort_by_vertex(&mut entries, |(key, _)| key[0] as usize);
 
     mesh.faces.reserve(entries.len());
     let mut i = 0;
@@ -4063,7 +4064,7 @@ fn sorted_undirected_edges(mesh: &PolyMesh) -> Vec<u64> {
             }
         }
     }
-    sort_edge_keys(&mut edges, 32);
+    sort_by_vertex(&mut edges, |key| (key >> 32) as usize);
     edges
 }
 
@@ -4694,7 +4695,7 @@ fn prune_folded_flaps(mesh: &mut PolyMesh, fz: &Frozen) {
                 }
             }
         }
-        edge_inc.sort_unstable();
+        sort_by_vertex(&mut edge_inc, |edge| (edge.0 >> 32) as usize);
         let mut counts: Vec<(u64, u32, usize, usize)> = Vec::with_capacity(edge_inc.len() / 2 + 1);
         let mut i = 0;
         while i < edge_inc.len() {
@@ -4857,40 +4858,50 @@ fn prune_folded_flaps(mesh: &mut PolyMesh, fz: &Frozen) {
     }
 }
 
-/// Fast manifold + consistent-winding check (returns number of bad undirected/unoriented edges).
-/// Sorts edge keys whose bits from `shift` up hold a vertex index. Same result as
-/// `sort_unstable`, but as a counting sort on that index plus tiny per-bucket sorts: O(V + E)
-/// instead of O(E log E) for the edge passes that run on every cleanup step.
-fn sort_edge_keys(keys: &mut Vec<u64>, shift: u32) {
-    let n_keys = keys.len();
-    let n_buckets = keys.iter().map(|&k| (k >> shift) as usize).max().map_or(0, |m| m + 1);
-    if n_keys < 256 || n_buckets > n_keys.saturating_mul(4) {
+/// Group dense topology records by their leading vertex, then sort each small bucket.
+/// The vertex projection must be monotone in the record's natural ordering.
+fn sort_by_vertex<T: Copy + Ord>(keys: &mut Vec<T>, vertex: impl Fn(T) -> usize) {
+    let n = keys.len();
+    if n < 256 || n > u32::MAX as usize {
         keys.sort_unstable();
         return;
     }
-    let mut start = vec![0u32; n_buckets + 1];
-    for &k in keys.iter() {
-        start[(k >> shift) as usize + 1] += 1;
+    let max_vertex = keys.iter().copied().map(&vertex).max().unwrap_or(0);
+    if max_vertex >= n.saturating_mul(4) {
+        // A local patch can contain just a few of a much larger mesh's vertices.
+        keys.sort_unstable();
+        return;
     }
-    for b in 0..n_buckets {
-        start[b + 1] += start[b];
+
+    // Counts become write cursors, then exclusive ends. Reuse the same allocation.
+    let mut ends = vec![0u32; max_vertex + 1];
+    for &key in keys.iter() {
+        ends[vertex(key)] += 1;
     }
-    let mut fill = start.clone();
-    let mut out = vec![0u64; n_keys];
-    for &k in keys.iter() {
-        let slot = &mut fill[(k >> shift) as usize];
-        out[*slot as usize] = k;
+    let mut offset = 0;
+    for slot in &mut ends {
+        let count = *slot;
+        *slot = offset;
+        offset += count;
+    }
+    let mut out = vec![keys[0]; n];
+    for &key in keys.iter() {
+        let slot = &mut ends[vertex(key)];
+        out[*slot as usize] = key;
         *slot += 1;
     }
-    for b in 0..n_buckets {
-        let (lo, hi) = (start[b] as usize, start[b + 1] as usize);
+    let mut lo = 0;
+    for end in ends {
+        let hi = end as usize;
         if hi - lo > 1 {
             out[lo..hi].sort_unstable();
         }
+        lo = hi;
     }
     *keys = out;
 }
 
+/// Fast manifold + consistent-winding check (returns number of bad undirected/unoriented edges).
 fn count_bad_or_unoriented_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
     if mesh.faces.is_empty() {
         return 1;
@@ -4913,7 +4924,7 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh, fz: &Frozen) -> usize {
             }
         }
     }
-    sort_edge_keys(&mut half_edges, 33);
+    sort_by_vertex(&mut half_edges, |key| (key >> 33) as usize);
     let mut bad = 0usize;
     let mut i = 0;
     let m = half_edges.len();
@@ -5857,7 +5868,7 @@ fn bad_edges_near_frozen(mesh: &PolyMesh, fz: &Frozen) -> bool {
             }
         }
     }
-    sort_edge_keys(&mut half_edges, 33);
+    sort_by_vertex(&mut half_edges, |key| (key >> 33) as usize);
     let frozen_pts: Vec<Vec3> = fz
         .keys
         .iter()
@@ -7599,6 +7610,22 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_buckets_match_total_order_for_dense_and_sparse_records() {
+        for n in [0usize, 1, 255, 256, 257, 4096] {
+            for stride in [0, 1, 7, 1024] {
+                let mut keys: Vec<_> = (0..n)
+                    .rev()
+                    .map(|i| ((i * 37 % 83) * stride, i % 11, i % 5))
+                    .collect();
+                let mut expected = keys.clone();
+                expected.sort_unstable();
+                sort_by_vertex(&mut keys, |key| key.0);
+                assert_eq!(keys, expected, "n={n}, stride={stride}");
+            }
+        }
+    }
 
     #[test]
     fn nudge_scope_isolation_failure_and_nonfinite_measurement() {

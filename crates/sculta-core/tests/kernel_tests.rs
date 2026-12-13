@@ -6,6 +6,24 @@ use sculta_core::Scene;
 use std::time::Instant;
 
 #[test]
+fn adjacency_preserves_face_order_and_directed_edge_multiplicity() {
+    use sculta_core::{Face, PolyMesh};
+
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, -Vec3::Y];
+    mesh.faces = vec![
+        Face::new(vec![0, 1, 2], 1, 0),
+        Face::new(vec![1, 0, 3], 2, 0),
+        Face::new(vec![0, 0, 1, 4], 3, 0),
+    ];
+    let adj = mesh.build_adjacency();
+    assert_eq!(adj.edge_faces[&(0, 1)].as_slice(), &[0, 1, 2]);
+    assert_eq!(adj.directed_counts[&(0, 1)], 2);
+    assert_eq!(adj.directed_counts[&(1, 0)], 1);
+    assert!(!adj.directed_counts.contains_key(&(0, 0)));
+}
+
+#[test]
 fn test_coplanar_union_exact_watertight() {
     // Coplanar-face union of two touching cubes must merge cleanly with zero non-manifold edges.
     let mut s = Scene::new();

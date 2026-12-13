@@ -144,6 +144,28 @@ fn all_nine_neighbor_cells_preserve_candidates() {
 }
 
 #[test]
+fn y_search_does_not_skip_matches_across_overlapping_x_groups() {
+    // Y restarts from zero in the next group, even when the X values compare equal.
+    for (x, next) in [(-0.0, 0.0), (8.0, 8.5), (8.0, 9.0)] {
+        let points = [
+            Vec3::new(-5.0, 0.0, 0.0),
+            Vec3::new(x, 0.0, 0.0),
+            Vec3::new(x, 100.0, 0.0),
+            Vec3::new(next, 0.0, 0.0),
+        ];
+        let (_, remap) = check(&points, 1.0);
+        assert_eq!(remap[1], remap[3]);
+    }
+}
+
+#[test]
+fn isolated_plane_respects_underflow_in_squared_distance() {
+    let points = [Vec3::ZERO, Vec3::new(0.0, 2e-200, 0.0)];
+    let (_, remap) = check(&points, 1e-200);
+    assert_eq!(remap[0], remap[1]);
+}
+
+#[test]
 fn rounded_distance_and_next_bit_boundaries() {
     let rounded = [Vec3::new(0.0, -2.0f64.powi(-54), 0.0), Vec3::Y];
     for before in [0, 64, 2048] {
@@ -330,6 +352,23 @@ fn fixed_seed_plane_slab_volume_clusters_and_duplicates() {
         indexed_cases > 0,
         "differential corpus must exercise the index"
     );
+}
+
+#[test]
+fn cleanup_keeps_corner_attributes_aligned_after_multiple_collapses() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Y, Vec3::Y];
+    let mut face = Face::new(vec![0, 0, 1, 1, 1, 2, 3, 3, 0], 17, 0);
+    face.uvs = (0..9).map(|i| [i as f32, 0.0]).collect();
+    face.colors = (0..9).map(|i| [i as f32 / 8.0; 4]).collect();
+    mesh.faces = vec![Face::new(vec![0, 0, 1], 16, 0), face];
+    mesh.weld_and_clean(1e-6);
+    assert_eq!(mesh.faces.len(), 1);
+    let kept = &mesh.faces[0];
+    assert_eq!(kept.lineage, 17);
+    assert_eq!(kept.verts.as_slice(), &[0, 2, 3, 1]);
+    assert_eq!(kept.uvs, [0, 2, 5, 6].map(|i| [i as f32, 0.0]));
+    assert_eq!(kept.colors, [0, 2, 5, 6].map(|i| [i as f32 / 8.0; 4]));
 }
 
 #[test]

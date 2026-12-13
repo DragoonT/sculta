@@ -15,6 +15,7 @@ use std::path::Path;
 
 mod blend;
 mod camera;
+mod checksum;
 pub use camera::Camera;
 use camera::Frame;
 
@@ -1981,9 +1982,7 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     bw.write_bits_lsb(1, 1); // BFINAL = 1
     bw.write_bits_lsb(1, 2); // BTYPE = 01 (Fixed Huffman)
 
-    const ADLER_MOD: u32 = 65521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
+    let mut adler = 1u32;
 
     for y in 0..(h as usize) {
         // 1. Sub-filter scanline into L1-resident `cur_row`
@@ -2008,28 +2007,8 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
             }
         }
 
-        // 2. Incremental 8x-unrolled Adler-32 directly from L1 cache
-        for chunk in cur_row.chunks(5552) {
-            let mut iter = chunk.chunks_exact(8);
-            for c in &mut iter {
-                let b0 = c[0] as u32;
-                let b1 = c[1] as u32;
-                let b2 = c[2] as u32;
-                let b3 = c[3] as u32;
-                let b4 = c[4] as u32;
-                let b5 = c[5] as u32;
-                let b6 = c[6] as u32;
-                let b7 = c[7] as u32;
-                s2 += s1 * 8 + b0 * 8 + b1 * 7 + b2 * 6 + b3 * 5 + b4 * 4 + b5 * 3 + b6 * 2 + b7;
-                s1 += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
-            }
-            for &b in iter.remainder() {
-                s1 += b as u32;
-                s2 += s1;
-            }
-            s1 %= ADLER_MOD;
-            s2 %= ADLER_MOD;
-        }
+        // 2. Include the filter byte in the checksum of the uncompressed stream.
+        adler = checksum::adler32(adler, &cur_row);
 
         // 3. Deflate `cur_row` directly from L1 cache (RLE dist=1 + prev-scanline dist=stride)
         let has_prev = y > 0 && check_stride;
@@ -2115,7 +2094,6 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
 
     bw.write_fixed_lit(256); // End of block
     let mut zlib = bw.finish();
-    let adler = (s2 << 16) | s1;
     zlib.extend_from_slice(&adler.to_be_bytes());
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
@@ -2139,7 +2117,7 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
-    let crc = crc32(tag, data);
+    let crc = checksum::crc32(tag, data);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
@@ -2341,36 +2319,6 @@ pub fn write_blueprint_svg_with_unit(
     let mut bw = BufWriter::new(f);
     bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
     bw.flush().map_err(|e| e.to_string())
-}
-
-const fn make_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            if c & 1 != 0 {
-                c = 0xEDB8_8320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-const CRC32_TABLE: [u32; 256] = make_crc32_table();
-
-fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in tag.iter().chain(data.iter()) {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
 }
 
 #[cfg(test)]

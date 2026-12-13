@@ -23,6 +23,12 @@ Independent geometric verification, LLM benchmark harnesses, and archived evalua
 
 Run scripts directly from the repository root (e.g. `python3 bench/gate_verify.py`).
 
+## Kernel benchmarks
+
+Run `python3 bench/autoresearch_runner.py --dry-run --metric weld --reps 3` to measure a local baseline and run the core tests. Dry runs need only Python's standard library and Cargo with the workspace dependencies cached. They make no model requests.
+
+The runner scores the median of the repeated runs in milliseconds. The default `suite` measures eight modeling pipelines. Use `render_512px` for the quad PNG preview or `weld` for the sum of all `weld_*` case medians. The weld score excludes the dense Boolean cases. All three modes check PNG, GLB and mesh fingerprints across runs and against the baseline before accepting a candidate.
+
 ## CSG Booleans: Before / After
 
 Localized booleans, the exact (constrained-triangulation) split step, the incremental self-intersection and manifold certificates, and Delaunay re-triangulation of rebuilt planar regions (see [`docs/explanation/architecture.md`](../docs/explanation/architecture.md#localized-booleans-on-a-growing-part)), measured with `python3 bench/csg_bench.py --baseline <main build> --reps 7` on an 8-core Apple Silicon host; median wall time of `sculta eval --strict`. Raw numbers: [`results/csg_bench_localized.json`](results/csg_bench_localized.json).

@@ -880,7 +880,8 @@ impl PolyMesh {
         // boolean triangulation into uneven sliver triangles never skews planar CAD shading normals.
         let (face_eff_n, face_eff_area): (Vec<Vec3>, Vec<f64>) =
             if self.weighted_normals && cos_thresh.is_some() && nf > 0 {
-                let adj = self.build_adjacency();
+                // Shading only needs incident faces, not directed edge counts.
+                let edge_faces = self.collect_edge_faces(total_corners, |_, _| {});
                 let mut cid = vec![usize::MAX; nf];
                 let mut c_area: Vec<f64> = Vec::new();
                 let mut c_nrm: Vec<Vec3> = Vec::new();
@@ -910,7 +911,7 @@ impl PolyMesh {
                         let m = verts.len();
                         for i in 0..m {
                             let ek = edge_key(verts[i], verts[(i + 1) % m]);
-                            if let Some(inc) = adj.edge_faces.get(&ek) {
+                            if let Some(inc) = edge_faces.get(&ek) {
                                 for &nb in inc {
                                     if cid[nb] == usize::MAX
                                         && is_bevel_face[nb] == bev_seed
@@ -1360,8 +1361,24 @@ impl PolyMesh {
     }
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
-        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        let corners = self.faces.iter().map(|f| f.verts.len()).sum();
+        let mut directed_counts = HashMap::with_capacity(corners);
+        let edge_faces = self.collect_edge_faces(corners, |u, v| {
+            *directed_counts.entry((u, v)).or_insert(0) += 1;
+        });
+        EdgeAdjacency {
+            edge_faces,
+            directed_counts,
+        }
+    }
+
+    fn collect_edge_faces(
+        &self,
+        corners: usize,
+        mut visit_directed: impl FnMut(usize, usize),
+    ) -> HashMap<(usize, usize), SmallVec<[usize; 2]>> {
+        // Each edge of a closed manifold is shared by two faces.
+        let mut edge_faces: HashMap<_, SmallVec<[usize; 2]>> = HashMap::with_capacity(corners / 2);
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
@@ -1371,13 +1388,10 @@ impl PolyMesh {
                     continue;
                 }
                 edge_faces.entry(edge_key(u, v)).or_default().push(fi);
-                *directed_counts.entry((u, v)).or_insert(0) += 1;
+                visit_directed(u, v);
             }
         }
-        EdgeAdjacency {
-            edge_faces,
-            directed_counts,
-        }
+        edge_faces
     }
 
     /// Dihedral angle (in radians, 0 = coplanar, pi/2 = 90deg corner) between two incident faces.
@@ -1697,54 +1711,52 @@ impl PolyMesh {
             ..
         } = weld_remap(&self.verts, tol);
         self.verts = new_verts;
-        let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
-        for mut f in self.faces.drain(..) {
-            let has_uvs = f.uvs.len() == f.verts.len();
-            let has_colors = f.colors.len() == f.verts.len();
-            let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
-            let mut dedup_uvs: Vec<[f32; 2]> = Vec::with_capacity(f.uvs.len());
-            let mut dedup_colors: Vec<[f32; 4]> = Vec::with_capacity(f.colors.len());
-            for (idx, &vi) in f.verts.iter().enumerate() {
-                let nvi = remap[vi];
-                if dedup.last().copied() != Some(nvi) {
-                    dedup.push(nvi);
-                    if has_uvs {
-                        dedup_uvs.push(f.uvs[idx]);
+        self.faces.retain_mut(|f| {
+            let n = f.verts.len();
+            if n < 3 {
+                return false;
+            }
+            // Most faces survive welding unchanged apart from the vertex indices.
+            // Write a compact prefix, moving attributes only when a corner was skipped.
+            let mut kept = 0;
+            for i in 0..n {
+                let vi = remap[f.verts[i]];
+                if kept > 0 && f.verts[kept - 1] == vi {
+                    continue;
+                }
+                f.verts[kept] = vi;
+                if kept != i {
+                    if f.uvs.len() == n {
+                        f.uvs[kept] = f.uvs[i];
                     }
-                    if has_colors {
-                        dedup_colors.push(f.colors[idx]);
+                    if f.colors.len() == n {
+                        f.colors[kept] = f.colors[i];
                     }
                 }
+                kept += 1;
             }
-            if dedup.len() > 1 && dedup.first() == dedup.last() {
-                dedup.pop();
-                if has_uvs {
-                    dedup_uvs.pop();
+            if kept > 1 && f.verts[0] == f.verts[kept - 1] {
+                kept -= 1;
+            }
+            if kept < 3 {
+                return false;
+            }
+            if kept != n {
+                f.verts.truncate(kept);
+                if f.uvs.len() == n {
+                    f.uvs.truncate(kept);
                 }
-                if has_colors {
-                    dedup_colors.pop();
+                if f.colors.len() == n {
+                    f.colors.truncate(kept);
                 }
-            }
-            if dedup.len() < 3 {
-                continue;
-            }
-            f.verts = dedup;
-            if has_uvs {
-                f.uvs = dedup_uvs;
-            }
-            if has_colors {
-                f.colors = dedup_colors;
             }
             let v0 = self.verts[f.verts[0]];
             let mut area2 = Vec3::ZERO;
-            for k in 1..(f.verts.len() - 1) {
+            for k in 1..kept - 1 {
                 area2 += (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
             }
-            if area2.len_sq() > 1e-24 {
-                clean_faces.push(f);
-            }
-        }
-        self.faces = clean_faces;
+            area2.len_sq() > 1e-24
+        });
         self.compact_unused_verts();
     }
 
@@ -1968,6 +1980,9 @@ fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
     let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);
     let mut index: Option<WeldIndex> = None;
     let mut may_index = true;
+    let mut plane_x: Option<f64> = None;
+    let mut plane_start = 0;
+    let mut isolated = true;
     #[cfg(test)]
     let mut index_attempts = 0;
     #[cfg(test)]
@@ -1980,6 +1995,13 @@ fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
             found = index.find(p, &new_verts, tol, tol_sq);
         } else {
             let start = new_verts.len();
+            // Y is sorted only within one total_cmp group (including the sign of zero).
+            // A gap wider than tol rules out every representative in earlier groups.
+            if plane_x.map(f64::to_bits) != Some(p.x.to_bits()) {
+                isolated = plane_x.is_none_or(|x| p.x - x > tol);
+                plane_x = Some(p.x);
+                plane_start = start;
+            }
             let mut k = start;
             while k > 0 {
                 k -= 1;
@@ -1987,12 +2009,23 @@ fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
                 if p.x - q.x > tol {
                     break;
                 }
+                // Use the same rounded square as len_sq, including underflow at tiny scales.
+                let dy = p.y - q.y;
+                if isolated && dy * dy > tol_sq {
+                    break;
+                }
                 if (p - q).len_sq() <= tol_sq {
                     found = Some(k);
                     break;
                 }
             }
-            if found.is_none() && may_index && start - k >= WELD_SCAN_WINDOW {
+            // Count the full plane even after a Y exit. A later X group may overlap it.
+            let window = if isolated {
+                start - plane_start
+            } else {
+                start - k
+            };
+            if found.is_none() && may_index && window >= WELD_SCAN_WINDOW {
                 may_index = false;
                 #[cfg(test)]
                 {

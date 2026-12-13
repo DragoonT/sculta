@@ -78,6 +78,12 @@ fn dense_plate(n: usize) -> PolyMesh {
     mesh
 }
 
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 fn bench_mesh(name: &str, input: &PolyMesh, mut operation: impl FnMut(PolyMesh) -> PolyMesh) {
     let mut times = Vec::new();
     let mut expected = None;
@@ -92,9 +98,7 @@ fn bench_mesh(name: &str, input: &PolyMesh, mut operation: impl FnMut(PolyMesh) 
         let inv = MeshInvariants::compute(&output);
         assert!(inv.is_valid_solid(), "{name}: {inv:?}");
         let bytes = serde_json::to_vec(&output).unwrap();
-        let fingerprint = bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-        });
+        let fingerprint = fingerprint(&bytes);
         if let Some(previous) = expected {
             assert_eq!(fingerprint, previous, "{name}: nondeterministic output");
         }
@@ -201,20 +205,31 @@ fn main() {
     println!("  shell_solid:  {:8.1} us", us_shell);
     println!("  invariants:   {:8.1} us", us_inv);
     println!("  write_glb:    {:8.1} us", us_glb);
-    println!("  render_512px: {:8.1} us", us_png);
+    let png = sculta_core::render::render_quad_png_bytes(&sub3, 512).unwrap();
+    println!(
+        "  render_512px: {:8.1} us  hash={:016x}",
+        us_png,
+        fingerprint(&png)
+    );
 
     // --- Full end-to-end macro benchmarks (8 canonical modeling tasks + invariant assertions) ---
     println!("\n=== FULL MODELING PIPELINE LATENCY (ms, median of 3, strict WT=true NM=0) ===");
     let run_case = |name: &str, exp_vol: f64, f: &dyn Fn() -> Scene| -> f64 {
         let mut times = Vec::new();
         let mut last_inv = None;
+        let mut expected = None;
         for _ in 0..3 {
             let t0 = Instant::now();
             let s = f();
             let mesh = s.merged_mesh(None).unwrap();
             let inv = MeshInvariants::compute(&mesh);
-            let _ = write_glb_bytes(&mesh, false).unwrap();
+            let glb = write_glb_bytes(&mesh, false).unwrap();
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let hash = fingerprint(&glb);
+            if let Some(previous) = expected {
+                assert_eq!(hash, previous, "{name}: nondeterministic GLB");
+            }
+            expected = Some(hash);
             last_inv = Some(inv);
         }
         times.sort_by(|a, b| a.total_cmp(b));
@@ -225,7 +240,15 @@ fn main() {
             "INVARIANT FAILURE on {name}: WT={} NM={} B={} vol={:.4} (exp {:.4})",
             inv.watertight, inv.non_manifold_edges, inv.boundary_edges, inv.volume, exp_vol
         );
-        println!("  {:18} {:8.2} ms  V={:5} F={:5}  vol={:.4}  WT=ok", name, med, inv.verts, inv.faces, inv.volume);
+        println!(
+            "  {:18} {:8.2} ms  V={:5} F={:5}  vol={:.4}  WT=ok  hash={:016x}",
+            name,
+            med,
+            inv.verts,
+            inv.faces,
+            inv.volume,
+            expected.unwrap()
+        );
         med
     };
 
