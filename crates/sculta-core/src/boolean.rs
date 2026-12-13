@@ -7721,6 +7721,50 @@ fn reuse_coincident_indices(verts: &[Vec3], indices: &mut [[usize; 3]]) {
     }
 }
 
+/// A trailing fan has no internal pairs to test: all its triangles share a
+/// vertex. Peel off further fans only when their bounds miss the entire tail.
+/// Keep every triangle in the tree for queries from earlier faces.
+fn si_query_count(tris: &[Tri], indices: &[[usize; 3]], budget: u64) -> usize {
+    let n = tris.len() as u64;
+    // A query visits at most n triangles and costs one extra unit. If the
+    // budget could run out, retain the exact visit counts and witness order.
+    if n.saturating_mul(n + 1) > budget {
+        return tris.len();
+    }
+    const MIN_FAN: usize = 8;
+    let mut end = tris.len();
+    let mut tail = Aabb::empty();
+    while end >= MIN_FAN {
+        let last = indices[end - 1];
+        let mut start = end;
+        for hub in last {
+            if !indices[end - MIN_FAN].contains(&hub) {
+                continue;
+            }
+            let mut i = end - 1;
+            while i > 0 && indices[i - 1].contains(&hub) {
+                i -= 1;
+            }
+            start = start.min(i);
+        }
+        if end - start < MIN_FAN {
+            break;
+        }
+        let mut fan = Aabb::empty();
+        for t in &tris[start..end] {
+            fan.include(t.aabb.min);
+            fan.include(t.aabb.max);
+        }
+        if si_bounds_overlap(&tail, &fan) {
+            break;
+        }
+        tail.include(fan.min);
+        tail.include(fan.max);
+        end = start;
+    }
+    end
+}
+
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
     let mut work: u64 = 0;
     if mesh.faces.len() < 2 {
@@ -7762,10 +7806,14 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
     if mesh.verts.len() > nt {
         reuse_coincident_indices(&mesh.verts, &mut tri_v);
     }
+    let queries = si_query_count(&tris, &tri_v, budget);
+    if queries == 0 {
+        return (OverlapCheck::Clear, None);
+    }
     let bvh = TriBvh::build(&tris);
     let mut hits: Vec<u32> = Vec::with_capacity(32);
 
-    for i in 0..nt {
+    for i in 0..queries {
         let vi = tri_v[i];
         let ti = &tris[i];
         bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
@@ -7834,6 +7882,46 @@ mod tests {
                 assert_eq!(project_vertices(&vertices, axis).map(f64::to_bits), expected);
             }
         }
+    }
+
+    #[test]
+    fn cylinder_fans_skip_only_queries_that_cannot_change_the_verdict() {
+        let mesh = crate::primitives::make_cylinder(0.5, 1.0, 128, 1).triangulated();
+        let indices: Vec<_> = mesh
+            .faces
+            .iter()
+            .map(|f| [f.verts[0], f.verts[1], f.verts[2]])
+            .collect();
+        let mut tris: Vec<_> = indices
+            .iter()
+            .map(|ids| {
+                let [a, b, c] = ids.map(|i| mesh.verts[i]);
+                Tri::from_verts_rel(a, b, c).unwrap()
+            })
+            .collect();
+        assert_eq!(si_query_count(&tris, &indices, u64::MAX), 256);
+        assert_eq!(si_query_count(&tris, &indices, 1000), tris.len());
+        // The two caps still share no indices when their bounds overlap.
+        // The earlier one must now be tested against the later one.
+        tris[256].aabb.max.z = 0.5;
+        assert_eq!(si_query_count(&tris, &indices, u64::MAX), 382);
+    }
+
+    #[test]
+    fn earlier_faces_can_still_intersect_a_trailing_fan() {
+        let mut mesh = crate::primitives::make_cylinder(0.5, 1.0, 32, 1);
+        let a = mesh.verts.len();
+        mesh.verts.extend([
+            Vec3::new(0.08, 0.11, 0.25),
+            Vec3::new(0.08, 0.11, 0.75),
+            Vec3::new(0.3, 0.19, 0.75),
+        ]);
+        mesh.faces
+            .insert(0, Face::new(SmallVec::from_slice(&[a, a + 1, a + 2]), 0, 0));
+        let hit = self_intersection_pass(&mesh, None, u64::MAX);
+        assert_eq!(hit.0, OverlapCheck::Overlap);
+        assert!(hit.1.is_some());
+        assert_eq!(hit, self_intersection_pass(&mesh, None, 500));
     }
 
     #[test]

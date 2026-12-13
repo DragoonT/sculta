@@ -1186,7 +1186,28 @@ impl PolyMesh {
             let d = self.verts[vi] - origin;
             pts2d.push((d.dot(u_axis), d.dot(v_axis)));
         }
-        let mut poly: SmallVec<[usize; 16]> = (0..n).collect();
+        out.reserve_exact(n - 2);
+        // On convex caps the first ear usually succeeds at every step. If all
+        // remaining points are strictly outside its diagonal, the third side
+        // test in point_in_tri_2d already rules them out. Keep the same ear
+        // order and resume general clipping on the first ambiguous diagonal.
+        let mut first = 0;
+        while first + 3 < n {
+            let a = pts2d[n - 1];
+            let b = pts2d[first];
+            let c = pts2d[first + 1];
+            let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+            if cross <= 1e-12
+                || pts2d[first + 2..n - 1]
+                    .iter()
+                    .any(|p| (a.0 - c.0) * (p.1 - c.1) - (a.1 - c.1) * (p.0 - c.0) >= -1e-12)
+            {
+                break;
+            }
+            out.push([n - 1, first, first + 1]);
+            first += 1;
+        }
+        let mut poly: SmallVec<[usize; 16]> = (first..n).collect();
         let mut guard = n * n + 10;
         while poly.len() > 3 && guard > 0 {
             guard -= 1;
@@ -1477,71 +1498,13 @@ impl PolyMesh {
             return out;
         }
 
-        // General ear-clipping projected onto face normal plane
-        let normal = self.face_normal(fi);
-        if normal.len_sq() < 1e-18 {
-            return out;
+        // Share the projected polygon and ear order with the UV/color path.
+        // Reuse its output storage when converting corners to vertex indices.
+        let mut triangles = self.triangulate_face_corners(fi);
+        for tri in &mut triangles {
+            *tri = tri.map(|corner| fv[corner]);
         }
-        let u_axis = if normal.x.abs() < 0.9 {
-            normal.cross(Vec3::X).normalized()
-        } else {
-            normal.cross(Vec3::Y).normalized()
-        };
-        let v_axis = normal.cross(u_axis).normalized();
-        let origin = self.verts[fv[0]];
-
-        let proj = |vi: usize| -> (f64, f64) {
-            let d = self.verts[vi] - origin;
-            (d.dot(u_axis), d.dot(v_axis))
-        };
-
-        let mut poly: Vec<usize> = fv.iter().copied().collect();
-        let mut guard = poly.len() * poly.len() + 10;
-        while poly.len() > 3 && guard > 0 {
-            guard -= 1;
-            let m = poly.len();
-            let mut clipped = false;
-            for i in 0..m {
-                let prev = poly[(i + m - 1) % m];
-                let curr = poly[i];
-                let next = poly[(i + 1) % m];
-                let a = proj(prev);
-                let b = proj(curr);
-                let c = proj(next);
-                let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-                if cross <= 1e-12 {
-                    continue;
-                }
-                let mut any_inside = false;
-                for &vj in &poly[..m] {
-                    if vj == prev || vj == curr || vj == next {
-                        continue;
-                    }
-                    if point_in_tri_2d(proj(vj), a, b, c) {
-                        any_inside = true;
-                        break;
-                    }
-                }
-                if !any_inside {
-                    out.push([prev, curr, next]);
-                    poly.remove(i);
-                    clipped = true;
-                    break;
-                }
-            }
-            if !clipped {
-                // Fallback fan if polygon is slightly non-planar
-                for i in 1..(poly.len() - 1) {
-                    out.push([poly[0], poly[i], poly[i + 1]]);
-                }
-                poly.clear();
-                break;
-            }
-        }
-        if poly.len() == 3 {
-            out.push([poly[0], poly[1], poly[2]]);
-        }
-        out
+        triangles
     }
 
     pub fn triangulated(&self) -> PolyMesh {
@@ -2101,6 +2064,37 @@ fn point_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -
     let s2 = (c.0 - b.0) * (p.1 - b.1) - (c.1 - b.1) * (p.0 - b.0);
     let s3 = (a.0 - c.0) * (p.1 - c.1) - (a.1 - c.1) * (p.0 - c.0);
     s1 >= -1e-12 && s2 >= -1e-12 && s3 >= -1e-12
+}
+
+#[cfg(test)]
+mod triangulation_tests {
+    use super::*;
+
+    #[test]
+    fn cap_fan_preserves_corner_order_through_the_last_triangle() {
+        let mesh = crate::primitives::make_cylinder(0.5, 1.0, 128, 1);
+        for fi in [128, 129] {
+            let mut expected: Vec<_> = (0..125).map(|i| [127, i, i + 1]).collect();
+            expected.push([125, 126, 127]);
+            assert_eq!(mesh.triangulate_face_corners(fi).as_slice(), expected);
+            for tri in &mut expected {
+                *tri = tri.map(|corner| mesh.faces[fi].verts[corner]);
+            }
+            assert_eq!(mesh.triangulate_face(fi).as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn concave_polygon_resumes_clipping_after_the_first_ear() {
+        let mut mesh = PolyMesh::new();
+        for (x, y) in [(-1., 0.), (0., 0.), (2., 0.), (2., 2.), (1., 0.8), (0., 2.)] {
+            mesh.add_vert(Vec3::new(x, y, 0.0));
+        }
+        mesh.add_face(vec![0, 1, 2, 3, 4, 5], 1, None);
+        let expected = [[5, 0, 1], [2, 3, 4], [1, 2, 4], [1, 4, 5]];
+        assert_eq!(mesh.triangulate_face_corners(0).as_slice(), expected);
+        assert_eq!(mesh.triangulate_face(0).as_slice(), expected);
+    }
 }
 
 #[cfg(test)]
