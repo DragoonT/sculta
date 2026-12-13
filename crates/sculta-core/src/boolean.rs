@@ -2997,6 +2997,14 @@ fn split_touching_solids(mesh: &mut PolyMesh, fz: &Frozen) -> (usize, Option<Tri
     }
 }
 
+#[inline]
+fn position_hash(k: [u64; 3]) -> usize {
+    let h = k[0].wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ k[1].rotate_left(21).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ k[2].rotate_left(42).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 32)) as usize
+}
+
 /// Weld and cancel compact index triples before materializing the much larger Faces.
 fn assemble_triangles(out_tris: &[OutTri]) -> PolyMesh {
     let mut m = PolyMesh::new();
@@ -3008,16 +3016,9 @@ fn assemble_triangles(out_tris: &[OutTri]) -> PolyMesh {
     let cap = (out_tris.len() * 3 + 1).next_power_of_two().max(64);
     let mask = cap - 1;
     let mut exact_slots: Vec<u32> = vec![u32::MAX; cap];
-    let hash_bits = |k: [u64; 3]| -> usize {
-        let mut h = k[0].wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ k[1].rotate_left(21).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ k[2].rotate_left(42).wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^= h >> 32;
-        (h as usize) & mask
-    };
     let mut intern_vert = |p: Vec3, verts: &mut Vec<Vec3>| -> usize {
         let key = Frozen::key(p);
-        let mut slot = hash_bits(key);
+        let mut slot = position_hash(key) & mask;
         loop {
             let entry = exact_slots[slot];
             if entry == u32::MAX {
@@ -6541,27 +6542,14 @@ fn tri_plane_overlap_interval(tri: &[Vec3; 3], dists: [f64; 3], line_dir: Vec3, 
     }
 }
 
-fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool {
-    let s = scale.max(1e-9);
-    let plane_eps = 1e-7 * s;
-    let da = [
-        b.normal.dot(a.v[0]) - b.w,
-        b.normal.dot(a.v[1]) - b.w,
-        b.normal.dot(a.v[2]) - b.w,
-    ];
-    if (da[0] > plane_eps && da[1] > plane_eps && da[2] > plane_eps)
-        || (da[0] < -plane_eps && da[1] < -plane_eps && da[2] < -plane_eps)
-    {
+/// Both the shell and self-intersection passes supply unit-scale coordinates.
+fn tris_overlap_3d(a: &Tri, b: &Tri, distinct_solids: bool) -> bool {
+    let db = project_vertices(&b.v, a.normal).map(|x| x - a.w);
+    if separated_by_plane(db) {
         return false;
     }
-    let db = [
-        a.normal.dot(b.v[0]) - a.w,
-        a.normal.dot(b.v[1]) - a.w,
-        a.normal.dot(b.v[2]) - a.w,
-    ];
-    if (db[0] > plane_eps && db[1] > plane_eps && db[2] > plane_eps)
-        || (db[0] < -plane_eps && db[1] < -plane_eps && db[2] < -plane_eps)
-    {
+    let da = project_vertices(&a.v, b.normal).map(|x| x - b.w);
+    if separated_by_plane(da) {
         return false;
     }
     let line_dir = a.normal.cross(b.normal);
@@ -6569,15 +6557,15 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
         // Parallel or nearly parallel planes: only count as overlapping if genuinely coplanar
         // and their 2D projections share positive area.
         // The broad phase pads bounds. A real gap between the unpadded
-        // triangles rules out contact even when it is below plane_eps.
+        // triangles rules out contact even when it is below PLANE_EPS.
         if !a.aabb.overlaps(&b.aabb, 0.0) {
             return false;
         }
-        if da.iter().any(|d| d.abs() > plane_eps) || db.iter().any(|d| d.abs() > plane_eps) {
+        if da.iter().any(|d| d.abs() > PLANE_EPS) || db.iter().any(|d| d.abs() > PLANE_EPS) {
             return false;
         }
         let area = coplanar_tris_overlap_area(&a.v, &b.v, a.normal);
-        let area_eps = 1e-10 * s * s;
+        let area_eps = 1e-10;
         return area > area_eps;
     }
     // Non-parallel planes: a triangle strictly on one side of the other's plane cannot intersect it.
@@ -6591,7 +6579,7 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     // An edge can touch the interior of a face without penetrating it. The face then
     // straddles the edge triangle's plane, but the edge triangle lies entirely outside.
     // An inward adjacent triangle (a genuine crossing) still gets tested independently.
-    let exact_eps = 1e-12 * s;
+    let exact_eps = 1e-12;
     let outside = |ds: &[f64; 3]| ds.iter().all(|&x| x >= -exact_eps) && ds.iter().any(|&x| x > exact_eps);
     if outside(&da) || outside(&db) {
         return false;
@@ -6614,7 +6602,7 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, distinct_solids: bool) -> bool 
     let Some((tb0, tb1)) = tri_plane_overlap_interval(&b.v, db, d, exact_eps) else {
         return false;
     };
-    ta0.max(tb0) < ta1.min(tb1) - plane_eps
+    ta0.max(tb0) < ta1.min(tb1) - PLANE_EPS
 }
 
 pub(crate) fn connected_face_groups(mesh: &PolyMesh) -> Vec<Vec<usize>> {
@@ -6960,7 +6948,7 @@ fn overlap_pass(
                 continue;
             }
             let distinct_solids = comp_vols[ca as usize] > 0.0 && comp_vols[cb as usize] > 0.0;
-            if tris_overlap_3d(ta, &tris[j], 1.0, distinct_solids) {
+            if tris_overlap_3d(ta, &tris[j], distinct_solids) {
                 return Some(OverlapCheck::Overlap);
             }
         }
@@ -7170,11 +7158,9 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
     {
         return false;
     }
-    // `tris_overlap_3d`'s own first test (`tj` strictly on one side of `ti`'s plane, at scale 1):
-    // both this and the weld skip below answer "no overlap", so testing it first only saves time.
-    let plane_eps = 1e-7;
-    let d = [ti.normal.dot(tj.v[0]) - ti.w, ti.normal.dot(tj.v[1]) - ti.w, ti.normal.dot(tj.v[2]) - ti.w];
-    if (d[0] > plane_eps && d[1] > plane_eps && d[2] > plane_eps) || (d[0] < -plane_eps && d[1] < -plane_eps && d[2] < -plane_eps) {
+    // Only geometric overlaps need the nine position comparisons for unwelded
+    // neighbors. Keep the original triangle order for coplanar clipping.
+    if !tris_overlap_3d(ti, tj, false) {
         return false;
     }
     let weld_sq = (1e-5_f64).powi(2);
@@ -7185,7 +7171,7 @@ fn si_pair_overlaps(vi: [usize; 3], ti: &Tri, vj: [usize; 3], tj: &Tri) -> bool 
             }
         }
     }
-    tris_overlap_3d(ti, tj, 1.0, false)
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -7700,6 +7686,23 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
     SiVerdict::Clear
 }
 
+/// Triangle soups can give every corner a separate index. Reuse exact matches
+/// in the validator's scratch indices so adjacent pairs skip geometric clipping.
+/// A collision only loses a shortcut. The pair predicate still checks positions.
+fn reuse_coincident_indices(verts: &[Vec3], indices: &mut [[usize; 3]]) {
+    let capacity = indices.len().min(65536).next_power_of_two();
+    let mut slots = vec![usize::MAX; capacity];
+    for id in indices.iter_mut().flatten() {
+        let key = Frozen::key(verts[*id]);
+        let slot = &mut slots[position_hash(key) & (capacity - 1)];
+        if *slot != usize::MAX && Frozen::key(verts[*slot]) == key {
+            *id = *slot;
+        } else {
+            *slot = *id;
+        }
+    }
+}
+
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
     let mut work: u64 = 0;
     if mesh.faces.len() < 2 {
@@ -7735,6 +7738,11 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
     let nt = tris.len();
     if nt < 2 {
         return (OverlapCheck::Clear, None);
+    }
+    // Closed indexed surfaces typically have about twice as many triangles
+    // as vertices. Only pay for the position cache on vertex-heavy inputs.
+    if mesh.verts.len() > nt {
+        reuse_coincident_indices(&mesh.verts, &mut tri_v);
     }
     let bvh = TriBvh::build(&tris);
     let mut hits: Vec<u32> = Vec::with_capacity(32);
@@ -7808,6 +7816,56 @@ mod tests {
                 assert_eq!(project_vertices(&vertices, axis).map(f64::to_bits), expected);
             }
         }
+    }
+
+    #[test]
+    fn coincident_indices_preserve_exact_positions_even_on_hash_collisions() {
+        // A single triangle forces all three corners into the same slot.
+        let verts = [Vec3::X, Vec3::X, Vec3::X + Vec3::Y * 1e-9];
+        let mut indices = [[0, 1, 2]];
+        reuse_coincident_indices(&verts, &mut indices);
+        assert_eq!(indices, [[0, 0, 2]]);
+    }
+
+    #[test]
+    fn self_intersection_excludes_unwelded_neighbors_at_the_position_tolerance() {
+        let a = Tri::from_verts(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let tol = 1e-5_f64;
+        for (offset, expected) in [
+            (0.0, false),
+            (tol, false),
+            (f64::from_bits(tol.to_bits() + 1), true),
+        ] {
+            let b = Tri::from_verts(
+                Vec3::X * offset,
+                Vec3::new(0.6, 0.1, 0.0),
+                Vec3::new(0.1, 0.6, 0.0),
+            )
+            .unwrap();
+            // The area overlaps even when a vertex makes this pair adjacent.
+            assert!(tris_overlap_3d(&a, &b, false));
+            for (p, q) in [(&a, &b), (&b, &a)] {
+                assert_eq!(si_pair_overlaps([0, 1, 2], p, [3, 4, 5], q), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_overlap_distinguishes_a_small_gap_from_a_crossing() {
+        let a = Tri::from_verts(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let gap = Vec3::Z * (PLANE_EPS * 0.5);
+        let parallel = Tri::from_verts(gap, Vec3::X + gap, Vec3::Y + gap).unwrap();
+        let crossing = Tri::from_verts(
+            Vec3::new(0.25, 0.25, -0.5),
+            Vec3::new(0.25, 0.25, 0.5),
+            Vec3::new(0.75, 0.25, 0.0),
+        )
+        .unwrap();
+        for distinct in [false, true] {
+            assert!(!tris_overlap_3d(&a, &parallel, distinct));
+            assert!(tris_overlap_3d(&a, &crossing, distinct));
+        }
+        assert!(si_pair_overlaps([0, 1, 2], &a, [3, 4, 5], &crossing));
     }
 
     #[test]
