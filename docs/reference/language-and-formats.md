@@ -1,6 +1,6 @@
 # Language, units, and formats reference
 
-Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.4.8`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
+Authoritative specification for Sculta's two modeling dialects, semantic selectors, progressive topic extensions, unit system, and import/export formats (`v0.5.0`). For the exact live compiled prompt text, run `sculta spec` or `npx sculta-3d spec`.
 
 ## Coordinate system and evaluation rules
 

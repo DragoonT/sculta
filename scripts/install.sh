@@ -4,7 +4,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.sh | sh
 #
-# Env: SCULTA_VERSION=v0.4.8 (default: latest), SCULTA_INSTALL_DIR (default: ~/.local/bin).
+# Env: SCULTA_VERSION=v0.5.0 (default: latest), SCULTA_INSTALL_DIR (default: ~/.local/bin).
 # Windows: use scripts/install.ps1. Anywhere with Node 18+: `npx -y sculta-3d`.
 set -eu
 

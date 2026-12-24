@@ -3,7 +3,7 @@
 #
 #   irm https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.ps1 | iex
 #
-# Env: SCULTA_VERSION=v0.4.8 (default: latest), SCULTA_INSTALL_DIR (default: %LOCALAPPDATA%\sculta\bin).
+# Env: SCULTA_VERSION=v0.5.0 (default: latest), SCULTA_INSTALL_DIR (default: %LOCALAPPDATA%\sculta\bin).
 # Anywhere with Node 18+: `npx -y sculta-3d`.
 $ErrorActionPreference = "Stop"
 
