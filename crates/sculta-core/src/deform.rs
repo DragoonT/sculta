@@ -1088,7 +1088,65 @@ fn restore_deformed_shell_winding(mesh: &mut PolyMesh, pre_shells: &[(Vec<usize>
     }
 }
 
-/// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
+/// Linear affine shear along `axis`, displacing vertices along `dir` by `(coord(axis) - min_axis) * factor`.
+/// Keeps the `min_axis` face planted while leaning the part along `dir`, preserving volume and watertightness.
+pub fn deform_shear(
+    mesh: &PolyMesh,
+    axis: char,
+    dir: char,
+    factor: f64,
+    subdivs: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    check_axis(axis)?;
+    check_axis(dir)?;
+    let ax = axis.to_ascii_lowercase();
+    let dr = dir.to_ascii_lowercase();
+    if ax == dr {
+        return Err(format!(
+            "deform('shear'): shear direction '{dir}' must differ from axis '{axis}'"
+        ));
+    }
+    if !factor.is_finite() {
+        return Err(format!(
+            "deform('shear'): factor must be finite (got {factor})"
+        ));
+    }
+    if mesh.faces.is_empty() {
+        return Err("deform: empty mesh".into());
+    }
+    let mut out = if subdivs > 0 {
+        subdivide_across_axis(mesh, axis, subdivs.clamp(2, 24), op_id)
+    } else {
+        let mut cloned = mesh.clone();
+        cloned.clear_surfaces();
+        cloned
+    };
+    let pre_shells = capture_shell_signs(&out);
+    let bb = out.aabb();
+    let min_t = match ax {
+        'x' => bb.min.x,
+        'y' => bb.min.y,
+        _ => bb.min.z,
+    };
+    for v in &mut out.verts {
+        let t = match ax {
+            'x' => v.x,
+            'y' => v.y,
+            _ => v.z,
+        };
+        let shift = (t - min_t) * factor;
+        match dr {
+            'x' => v.x += shift,
+            'y' => v.y += shift,
+            _ => v.z += shift,
+        }
+    }
+    restore_deformed_shell_winding(&mut out, &pre_shells);
+    Ok(out)
+}
+
+/// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`, `shear`) matching Blender's SimpleDeform math.
 pub fn deform_simple(
     mesh: &PolyMesh,
     mode: &str,
@@ -1098,6 +1156,13 @@ pub fn deform_simple(
     subdivs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if mode.eq_ignore_ascii_case("shear") {
+        let default_dir = match axis.to_ascii_lowercase() {
+            'x' | 'y' => 'z',
+            _ => 'x',
+        };
+        return deform_shear(mesh, axis, default_dir, factor, subdivs, op_id);
+    }
     check_axis(axis)?;
     if mesh.faces.is_empty() {
         return Err("deform: empty mesh".into());
@@ -1187,7 +1252,7 @@ pub fn deform_simple(
                 }
             }
         }
-        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|curve|lattice)")),
+        other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper|shear|curve|lattice)")),
     }
 
     restore_deformed_shell_winding(&mut out, &pre_shells);

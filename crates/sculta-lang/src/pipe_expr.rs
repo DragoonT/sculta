@@ -189,6 +189,13 @@ pub(crate) fn statement_for_error(stmt_line: usize) -> String {
     )
 }
 
+/// Actionable error for statement-level `if cond:` pointing to conditional expressions and filters.
+pub(crate) fn statement_if_error(stmt_line: usize) -> String {
+    format!(
+        "line {stmt_line}: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
+    )
+}
+
 /// Error for a statement that starts with `//`: it is floor division here, and comments use `#`.
 pub(crate) fn line_comment_error(line: usize) -> String {
     format!("line {line}: '//' is floor division, not a comment; start comments with '#'")
