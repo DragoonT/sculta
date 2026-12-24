@@ -838,6 +838,9 @@ pub struct GlbSceneOptions {
     pub gpu_instancing: bool,
     /// Force per-instance named glTF nodes (prevents collapsing into GPU batches).
     pub preserve_node_names: bool,
+    /// Keep separate polygon corners instead of welding vertices across distinct faces
+    /// (default `false`; triangles from the same polygon still share corners).
+    pub by_corner: bool,
 }
 
 impl Default for GlbSceneOptions {
@@ -847,6 +850,7 @@ impl Default for GlbSceneOptions {
             deduplicate: true,
             gpu_instancing: false,
             preserve_node_names: false,
+            by_corner: false,
         }
     }
 }
@@ -859,6 +863,7 @@ impl GlbSceneOptions {
             deduplicate: true,
             gpu_instancing: true,
             preserve_node_names: false,
+            by_corner: false,
         }
     }
 }

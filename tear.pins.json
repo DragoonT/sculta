@@ -770,6 +770,30 @@
       "kind": "bug",
       "file": "tests/glb-compression.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAsYAAAAAG1fXf8"
+    },
+    {
+      "id": "contact-budget-counts",
+      "kind": "bug",
+      "file": "tests/contact-budget.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAIHAAAAAABaSv8"
+    },
+    {
+      "id": "preserve-batch-files",
+      "kind": "bug",
+      "file": "tests/batch-outputs.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAQAAAAAPyChas"
+    },
+    {
+      "id": "empty-cli-no-output",
+      "kind": "bug",
+      "file": "tests/empty-cli-args.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAMAAAAAFaCUVk"
+    },
+    {
+      "id": "unambiguous-export-target",
+      "kind": "bug",
+      "file": "tests/export-target.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAMAAAAAFaCUVk"
     }
   ]
 }

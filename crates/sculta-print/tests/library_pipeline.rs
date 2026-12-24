@@ -127,9 +127,9 @@ fn check_png_valid(png: &[u8]) -> (u32, u32) {
 }
 
 #[test]
-fn test_all_18_printers_and_9_materials_matrix() {
+fn test_all_20_printers_and_9_materials_matrix() {
     let printers = list_printers(None);
-    assert_eq!(printers.len(), 18);
+    assert_eq!(printers.len(), 20);
     let materials = list_materials(None);
     assert_eq!(materials.len(), 9);
     assert_eq!(parse_tech("fdm").unwrap(), Tech::Fdm);
@@ -171,6 +171,71 @@ fn test_all_18_printers_and_9_materials_matrix() {
         let rep = mm_input.audit(p, m, &DfmOptions::default());
         assert!(rep.printable, "{pid} + {mid} should be printable: {:?}", rep.issues);
     }
+
+    // Bambu Lab X2D per-nozzle reachability (#815):
+    // Primary reaches X = 0..256 (Z <= 261); auxiliary/dual starts at X = 20.5 (width 235.5, Z <= 256).
+    let x2d = get_printer("bambu_x2d").unwrap();
+    let x2d_dual = get_printer("bambu_x2d_dual").unwrap();
+    let pla = get_material("PLA").unwrap();
+
+    // 1. Part near left edge (X in [2, 22]) fits primary nozzle, fails dual-nozzle reach.
+    let left_edge = load_sculta_script(
+        "units(\"mm\")\npart = box(20, 20, 5, at=(12, 50, 2.5))",
+        "x2d_left_edge",
+    )
+    .unwrap();
+    let no_center = DfmOptions {
+        plate_center_xy: false,
+        ..DfmOptions::default()
+    };
+    let rep_primary = left_edge.audit(x2d, pla, &no_center);
+    assert!(
+        rep_primary.printable,
+        "left-edge part should fit bambu_x2d primary nozzle: {:?}",
+        rep_primary.issues
+    );
+    let rep_dual = left_edge.audit(x2d_dual, pla, &no_center);
+    assert!(
+        !rep_dual.printable,
+        "left-edge part (X=2..22) must fail bambu_x2d_dual (X>=20.5)"
+    );
+    assert!(
+        rep_dual.issues.iter().any(|i| i.check == "build_volume"),
+        "expected build_volume failure on bambu_x2d_dual: {:?}",
+        rep_dual.issues
+    );
+    assert!(
+        rep_dual
+            .issues
+            .iter()
+            .any(|i| i.message.contains("left_nozzle_only_zone")),
+        "expected left_nozzle_only_zone exclusion issue on bambu_x2d_dual: {:?}",
+        rep_dual.issues
+    );
+
+    // 2. Wide 245 mm part fits primary (<= 256 mm), exceeds shared dual width (235.5 mm).
+    let wide = load_sculta_script("units(\"mm\")\npart = box(245, 40, 10, z0=0)", "x2d_wide")
+        .unwrap();
+    assert!(wide.audit(x2d, pla, &DfmOptions::default()).printable);
+    assert!(!wide.audit(x2d_dual, pla, &DfmOptions::default()).printable);
+
+    // 3. Tall 259 mm part fits primary (<= 261 mm), exceeds dual height (256 mm).
+    let tall = load_sculta_script("units(\"mm\")\npart = box(30, 30, 259, z0=0)", "x2d_tall")
+        .unwrap();
+    assert!(tall.audit(x2d, pla, &DfmOptions::default()).printable);
+    assert!(!tall.audit(x2d_dual, pla, &DfmOptions::default()).printable);
+
+    // 4. `orient` centers inside the shared dual envelope (X >= 20.5).
+    let small = load_sculta_script("units(\"mm\")\npart = box(20, 20, 5)", "x2d_small").unwrap();
+    let (oriented, orient_res) = small
+        .auto_orient_mm(x2d_dual, pla, &DfmOptions::default())
+        .unwrap();
+    let cx = oriented.aabb().center().x;
+    assert!(
+        (cx - 138.25).abs() < 1e-3,
+        "expected orient on bambu_x2d_dual to center at X=138.25 mm, got {cx}"
+    );
+    assert!(orient_res.report.printable);
 
     // Incompatible pairings: enclosure/hardened warnings & cross-tech failures
     let a1_mini = get_printer("bambu_a1_mini").unwrap();

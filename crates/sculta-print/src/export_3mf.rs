@@ -30,6 +30,10 @@ pub struct Export3mfOptions {
     pub modifier_parts: Vec<String>,
     /// Whether to render and embed the 256x256 `Metadata/plate_1.png` thumbnail (default `true`).
     pub include_thumbnail: bool,
+    /// Optional bed-placement translation `[tx, ty, tz]` in mm written as a 3MF `<item transform="..."/>`
+    /// attribute so the exported `.3mf` preserves the exact checked pose (#876).
+    #[serde(default)]
+    pub build_transform_mm: Option<[f64; 3]>,
 }
 
 impl Default for Export3mfOptions {
@@ -41,6 +45,7 @@ impl Default for Export3mfOptions {
             nozzle_mm: None,
             modifier_parts: Vec::new(),
             include_thumbnail: true,
+            build_transform_mm: None,
         }
     }
 }
@@ -1012,9 +1017,20 @@ fn export_3mf_parts(
         });
     }
 
+    let build_shift = options
+        .build_transform_mm
+        .filter(|t| t[0].abs() + t[1].abs() + t[2].abs() > 1e-9);
     model_xml.push_str("</resources><build>");
     for asm in &assemblies {
-        let _ = write!(model_xml, r#"<item objectid="{}"/>"#, asm.asm_obj_id);
+        if let Some([tx, ty, tz]) = build_shift {
+            let _ = write!(
+                model_xml,
+                r#"<item objectid="{}" transform="1 0 0 0 1 0 0 0 1 {:.6} {:.6} {:.6}"/>"#,
+                asm.asm_obj_id, tx, ty, tz
+            );
+        } else {
+            let _ = write!(model_xml, r#"<item objectid="{}"/>"#, asm.asm_obj_id);
+        }
     }
     model_xml.push_str("</build></model>");
 
@@ -1157,11 +1173,14 @@ fn export_3mf_parts(
         .map_err(|e| PrintError::Export(e.to_string()))?;
 
     // Step 7: Metadata/plate_1.json
+    let shift_vec = build_shift
+        .map(Vec3::from_array)
+        .unwrap_or(Vec3::ZERO);
     let mut full_bb = Aabb::empty();
     for asm in &assemblies {
         if asm.bbox.is_valid() {
-            full_bb.include(asm.bbox.min);
-            full_bb.include(asm.bbox.max);
+            full_bb.include(asm.bbox.min + shift_vec);
+            full_bb.include(asm.bbox.max + shift_vec);
         }
     }
     let bbox_objects: Vec<serde_json::Value> = assemblies

@@ -1883,3 +1883,88 @@ fn test_issue_78_high_res_twisted_loft_shell_and_cut() {
         );
     }
 }
+
+#[test]
+fn test_glb_analytic_surfaces_and_quads_roundtrip() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::export::{write_glb_bytes, write_scene_glb_bytes};
+    use sculta_core::import::{read_glb_bytes, read_glb_parts};
+    use sculta_core::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+    use std::sync::Arc;
+
+    // 1a. Quad-authored meshes (box + torus) preserve 100% of 4-vertex quad faces + AnalyticSurfaces
+    let torus_quad = make_torus(0.8, 0.25, 24, 16, 1);
+    let torus_orig_quads = torus_quad.faces.iter().filter(|f| f.verts.len() == 4).count();
+    assert_eq!(torus_orig_quads, 24 * 16);
+    let torus_glb = write_glb_bytes(&torus_quad, true).expect("export torus glb");
+    let torus_rt = read_glb_bytes(&torus_glb).expect("re-import torus glb");
+    assert_eq!(
+        torus_rt.faces.iter().filter(|f| f.verts.len() == 4).count(),
+        torus_orig_quads,
+        "all 4-vertex quad faces on torus must round-trip through GLB quad_tris extras"
+    );
+
+    // 1b. Booleaned mechanical plate (planes + interior cylindrical bore: triangulated by CSG, 100% analytic-tagged)
+    let plate = make_box(4.0, 2.0, 0.4, 1);
+    let bore = make_cylinder(0.5, 1.0, 24, 2);
+    let flange = boolean_op(&plate, &bore, BoolOp::Difference, None, 3).expect("flange boolean");
+
+    let glb = write_glb_bytes(&flange, true).expect("export glb");
+    let rt = read_glb_bytes(&glb).expect("re-import glb");
+    let rt_inv = MeshInvariants::compute(&rt);
+    assert!(rt_inv.is_valid_solid() && rt_inv.genus == 1, "expected valid genus-1 solid: {rt_inv:?}");
+    assert!(!rt.surfaces.is_empty(), "analytic surfaces must round-trip through GLB extras");
+
+    let mut tagged_faces = 0usize;
+    for (fi, f) in rt.faces.iter().enumerate() {
+        if let Some(sr) = f.surface {
+            tagged_faces += 1;
+            let surf = &rt.surfaces[sr.id as usize];
+            for &vi in &f.verts {
+                let sd = surf.signed_distance(rt.verts[vi]).abs();
+                assert!(
+                    sd < 2e-4,
+                    "face {fi} vert {:?} drifted off analytic surface {surf:?} by {sd}",
+                    rt.verts[vi]
+                );
+            }
+            let fn_out = rt.face_normal(fi);
+            let sn_out = surf.oriented_normal(rt.face_centroid(fi), sr.same_sense);
+            assert!(
+                fn_out.dot(sn_out) > 0.95,
+                "face {fi} surface orientation mismatch: face={fn_out:?}, surf={sn_out:?}"
+            );
+        }
+    }
+    assert_eq!(tagged_faces, rt.faces.len(), "every face on booleaned flange should retain its AnalyticSurface");
+
+    // 2. Multi-part scene with translated cone, sphere, and torus prototypes
+    let cone = Arc::new(make_cone(0.6, 0.2, 1.0, 24, 4));
+    let sphere = Arc::new(make_sphere(0.45, 24, 16, 5));
+    let torus = Arc::new(make_torus(0.7, 0.2, 24, 16, 6));
+    let scene_glb = write_scene_glb_bytes(
+        &[
+            ("cone_part", &cone, [2.0, -1.0, 0.5]),
+            ("sphere_part", &sphere, [-2.0, 1.5, 0.0]),
+            ("torus_part", &torus, [0.0, 3.0, -0.5]),
+        ],
+        true,
+    )
+    .expect("export scene glb");
+
+    let parts = read_glb_parts(&scene_glb, None).expect("read scene glb parts");
+    assert_eq!(parts.len(), 3);
+    for (pname, pmesh) in &parts {
+        let inv = MeshInvariants::compute(pmesh);
+        assert!(inv.is_valid_solid(), "part {pname} invalid after round-trip: {inv:?}");
+        assert!(!pmesh.surfaces.is_empty(), "part {pname} lost analytic surfaces");
+        for f in &pmesh.faces {
+            let sr = f.surface.unwrap_or_else(|| panic!("part {pname} face missing SurfaceRef"));
+            let surf = &pmesh.surfaces[sr.id as usize];
+            for &vi in &f.verts {
+                let sd = surf.signed_distance(pmesh.verts[vi]).abs();
+                assert!(sd < 2e-4, "part {pname} vert drifted {sd} off {surf:?}");
+            }
+        }
+    }
+}

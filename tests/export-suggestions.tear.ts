@@ -1,7 +1,7 @@
 import { choice, expect, host, test } from "@anomaly/tear/mbt";
 import { loadSculta, type ScultaSession } from "../lib/index.mjs";
 
-const routes = { GLTF: "glb", dae: "glb", amf: "3mf", off: "obj", stepp: "step", unrelated: "" } as const;
+const routes = { USD: "usda", vrml: "wrl", "3ds": "glb", stepp: "step", unrelated: "" } as const;
 type Action = { ext: keyof typeof routes; scene: boolean };
 const exporter = host<ScultaSession, Action, boolean>({
   async open() { return (await loadSculta()).createSession(); },

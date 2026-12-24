@@ -1,5 +1,5 @@
 > [!NOTE]
-> **Archived verification snapshot (v0.2 release gate).** Measurements such as binary size (`1.1 MB`), peak RSS (`2.16 MB`), and MCP tokens (`722`) reflect v0.2 before later features (`.step`, `.3mf`, `units()`, LSCM UVs, Surface Nets remeshing). For current `v0.4.6` footprints and specs, see [README.md](../README.md) and [docs/reference/apis.md](reference/apis.md).
+> **Archived verification snapshot (v0.2 release gate).** Measurements such as binary size (`1.1 MB`), peak RSS (`2.16 MB`), and MCP tokens (`722`) reflect v0.2 before later features (`.step`, `.3mf`, `units()`, LSCM UVs, Surface Nets remeshing). For current `v0.4.7` footprints and specs, see [README.md](../README.md) and [docs/reference/apis.md](reference/apis.md).
 
 # Phase 3.6 — Independent Automated Verification Report
 

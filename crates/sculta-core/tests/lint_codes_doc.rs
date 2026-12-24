@@ -23,14 +23,14 @@ fn emitted_codes() -> Vec<&'static str> {
     codes
 }
 
-fn documented_codes() -> Vec<&'static str> {
-    let section = CLI_DOC
-        .split("\n## Lint codes\n")
-        .nth(1)
-        .expect("a `## Lint codes` section in docs/reference/cli.md");
-    let section = section.split("\n## ").next().unwrap_or(section);
-    let mut codes: Vec<&str> = section
-        .lines()
+fn documented_codes_in(doc: &str) -> Vec<&str> {
+    let mut lines = doc.lines();
+    assert!(
+        lines.any(|line| line == "## Lint codes"),
+        "a `## Lint codes` section in docs/reference/cli.md"
+    );
+    let mut codes: Vec<&str> = lines
+        .take_while(|line| !line.starts_with("## "))
         .filter_map(|line| line.strip_prefix("| `"))
         .filter_map(|rest| rest.split('`').next())
         .collect();
@@ -42,5 +42,11 @@ fn documented_codes() -> Vec<&'static str> {
 fn lint_codes_are_documented() {
     let emitted = emitted_codes();
     assert!(emitted.len() >= 13, "{emitted:?}");
-    assert_eq!(documented_codes(), emitted);
+    assert_eq!(documented_codes_in(CLI_DOC), emitted);
+}
+
+#[test]
+fn lint_codes_doc_handles_crlf() {
+    let crlf_doc = CLI_DOC.replace("\r\n", "\n").replace('\n', "\r\n");
+    assert_eq!(documented_codes_in(&crlf_doc), documented_codes_in(CLI_DOC));
 }

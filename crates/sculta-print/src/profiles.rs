@@ -151,9 +151,21 @@ const H2D_LEFT_RESTRICTED: ExclusionZone = ExclusionZone {
     reason: "Left 25 mm strip unreachable by right nozzle",
 };
 
+const X2D_LEFT_RESTRICTED: ExclusionZone = ExclusionZone {
+    name: "left_nozzle_only_zone",
+    x_min_mm: 0.0,
+    y_min_mm: 0.0,
+    x_max_mm: 20.5,
+    y_max_mm: 256.0,
+    z_min_mm: 0.0,
+    z_max_mm: None,
+    reason: "Left 20.5 mm strip unreachable by auxiliary (Bowden) nozzle",
+};
+
 const BAMBU_P1S_EXCLUSIONS: &[ExclusionZone] = &[BAMBU_CUTTER_ZONE];
 const H2D_SINGLE_EXCLUSIONS: &[ExclusionZone] = &[H2D_RIGHT_RESTRICTED];
 const H2D_DUAL_EXCLUSIONS: &[ExclusionZone] = &[H2D_LEFT_RESTRICTED, H2D_RIGHT_RESTRICTED];
+const X2D_DUAL_EXCLUSIONS: &[ExclusionZone] = &[X2D_LEFT_RESTRICTED];
 
 const BAMBU_NOZZLES: &[f64] = &[0.2, 0.4, 0.6, 0.8];
 const PRUSA_NOZZLES: &[f64] = &[0.25, 0.4, 0.6, 0.8];
@@ -319,6 +331,64 @@ pub static PRINTERS: &[PrinterProfile] = &[
         min_clearance_mm: 0.15,
         max_bridge_mm: 25.0,
         notes: "Enclosed CoreXY with hardened nozzle, LiDAR, and 18x28 mm cutter exclusion zone.",
+    },
+    PrinterProfile {
+        id: "bambu_x2d",
+        name: "Bambu Lab X2D (Primary Nozzle)",
+        manufacturer: "Bambu Lab",
+        tech: Tech::Fdm,
+        kinematics: Kinematics::DualNozzleCoreXy,
+        build_volume_mm: [256.0, 256.0, 261.0],
+        physical_bed_mm: [256.0, 256.0],
+        usable_origin_offset_mm: [0.0, 0.0],
+        exclusion_zones: &[],
+        nozzle_diameters_mm: BAMBU_NOZZLES,
+        default_nozzle_mm: 0.4,
+        xy_resolution_mm: [0.05, 0.05],
+        layer_height_range_mm: [0.04, 0.28],
+        default_layer_height_mm: 0.20,
+        enclosed: true,
+        heated_chamber_c: Some(65),
+        max_nozzle_temp_c: Some(350),
+        max_bed_temp_c: Some(120),
+        hardened_nozzle: true,
+        multi_material_slots: 16,
+        toolheads: 1,
+        purge: PURGE_BAMBU_AMS,
+        default_overhang_deg: 55.0,
+        min_wall_mm: 0.84,
+        min_clearance_mm: 0.15,
+        max_bridge_mm: 25.0,
+        notes: "X2D primary (direct-drive) nozzle envelope (256x256x261 mm, reaches X = 0 mm).",
+    },
+    PrinterProfile {
+        id: "bambu_x2d_dual",
+        name: "Bambu Lab X2D (Dual Nozzle)",
+        manufacturer: "Bambu Lab",
+        tech: Tech::Fdm,
+        kinematics: Kinematics::DualNozzleCoreXy,
+        build_volume_mm: [235.5, 256.0, 256.0],
+        physical_bed_mm: [256.0, 256.0],
+        usable_origin_offset_mm: [20.5, 0.0],
+        exclusion_zones: X2D_DUAL_EXCLUSIONS,
+        nozzle_diameters_mm: BAMBU_NOZZLES,
+        default_nozzle_mm: 0.4,
+        xy_resolution_mm: [0.05, 0.05],
+        layer_height_range_mm: [0.04, 0.28],
+        default_layer_height_mm: 0.20,
+        enclosed: true,
+        heated_chamber_c: Some(65),
+        max_nozzle_temp_c: Some(350),
+        max_bed_temp_c: Some(120),
+        hardened_nozzle: true,
+        multi_material_slots: 16,
+        toolheads: 2,
+        purge: PURGE_H2D_DUAL,
+        default_overhang_deg: 55.0,
+        min_wall_mm: 0.84,
+        min_clearance_mm: 0.15,
+        max_bridge_mm: 25.0,
+        notes: "X2D dual-nozzle shared envelope (235.5x256x256 mm, X >= 20.5 mm; left 20.5 mm strip unreachable by auxiliary nozzle).",
     },
     PrinterProfile {
         id: "bambu_h2d_single",
@@ -971,6 +1041,12 @@ pub fn get_printer(id: &str) -> Option<&'static PrinterProfile> {
         "a1" => "bambu_a1",
         "p1s" => "bambu_p1s",
         "x1c" | "x1_carbon" | "bambu_x1_carbon" => "bambu_x1c",
+        "x2d" | "x2d_single" | "bambu_x2d_single" | "x2d_primary" | "bambu_x2d_primary" => {
+            "bambu_x2d"
+        }
+        "x2d_dual" | "x2d_aux" | "bambu_x2d_aux" | "x2d_shared" | "bambu_x2d_shared" => {
+            "bambu_x2d_dual"
+        }
         "h2d" | "h2d_single" => "bambu_h2d_single",
         "h2d_dual" => "bambu_h2d_dual",
         "mk4s" => "prusa_mk4s",
@@ -1061,11 +1137,11 @@ mod tests {
 
     #[test]
     fn test_profile_counts_and_unique_ids() {
-        assert_eq!(PRINTERS.len(), 18);
+        assert_eq!(PRINTERS.len(), 20);
         assert_eq!(MATERIALS.len(), 9);
         assert_eq!(HEAT_INSERTS.len(), 6);
-        assert_eq!(list_printers(None).len(), 18);
-        assert_eq!(list_printers(Some(Tech::Fdm)).len(), 14);
+        assert_eq!(list_printers(None).len(), 20);
+        assert_eq!(list_printers(Some(Tech::Fdm)).len(), 16);
         assert_eq!(list_printers(Some(Tech::Msla)).len(), 3);
         assert_eq!(list_printers(Some(Tech::Sls)).len(), 1);
         assert_eq!(list_materials(Some(Tech::Fdm)).len(), 6);
@@ -1095,6 +1171,10 @@ mod tests {
         assert_eq!(get_printer("fuse 1+").unwrap().id, "formlabs_fuse_1p");
         assert_eq!(get_printer("h2d").unwrap().id, "bambu_h2d_single");
         assert_eq!(get_printer("h2d_dual").unwrap().id, "bambu_h2d_dual");
+        assert_eq!(get_printer("x2d").unwrap().id, "bambu_x2d");
+        assert_eq!(get_printer("bambu-x2d").unwrap().id, "bambu_x2d");
+        assert_eq!(get_printer("x2d_dual").unwrap().id, "bambu_x2d_dual");
+        assert_eq!(get_printer("bambu_x2d_shared").unwrap().id, "bambu_x2d_dual");
         assert!(get_printer("nonexistent").is_none());
 
         assert_eq!(get_material("pa-cf").unwrap().id, "PA_CF");
@@ -1126,6 +1206,19 @@ mod tests {
         assert_eq!(h2d_dual.physical_bed_mm, [350.0, 320.0]);
         assert_eq!(h2d_dual.usable_origin_offset_mm, [25.0, 0.0]);
         assert_eq!(h2d_dual.exclusion_zones.len(), 2);
+
+        let x2d = get_printer("bambu_x2d").unwrap();
+        assert_eq!(x2d.build_volume_mm, [256.0, 256.0, 261.0]);
+        assert_eq!(x2d.physical_bed_mm, [256.0, 256.0]);
+        assert_eq!(x2d.usable_origin_offset_mm, [0.0, 0.0]);
+        assert!(x2d.exclusion_zones.is_empty());
+
+        let x2d_dual = get_printer("bambu_x2d_dual").unwrap();
+        assert_eq!(x2d_dual.build_volume_mm, [235.5, 256.0, 256.0]);
+        assert_eq!(x2d_dual.physical_bed_mm, [256.0, 256.0]);
+        assert_eq!(x2d_dual.usable_origin_offset_mm, [20.5, 0.0]);
+        assert_eq!(x2d_dual.exclusion_zones.len(), 1);
+        assert_eq!(x2d_dual.exclusion_zones[0].x_max_mm, 20.5);
 
         let form4 = get_printer("formlabs_form_4").unwrap();
         assert_eq!(default_material_for_printer(form4).id, "RESIN_STD");

@@ -3,6 +3,7 @@ name = "sculta-cad"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository.workspace = true
 description = "Opt-in mechanical CAD, STEP/NURBS import, NURBS surfacing, CNC machinability DFM, and ISO 286 tolerance plugin for Sculta"
 
 [[bin]]

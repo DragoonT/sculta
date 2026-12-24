@@ -12,19 +12,35 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
       - name: Install Binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build and optimize wasm/sculta.wasm from source
         run: npm run build:wasm && ls -lh wasm/sculta.wasm
-      - run: npm test
-      - run: npm publish --access public
+      - name: Require an unpublished stable version and matching Git tag
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if [[ ! "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF" != "refs/tags/v$v" ]]; then
+            echo "::error::Expected a stable version and tag v$v, got $GITHUB_REF"
+            exit 1
+          fi
+          versions=$(npm view sculta-3d versions --json)
+          if jq -e --arg v "$v" 'index($v) != null' <<< "$versions"; then
+            echo "::error::sculta-3d@$v is already on npm"
+            exit 1
+          fi
+      - name: Pack once and test the release tarball
+        run: |
+          tarball=$(npm pack --silent)
+          SCULTA_TARBALL="$PWD/$tarball" npm test
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+      - run: npm publish "$TARBALL" --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

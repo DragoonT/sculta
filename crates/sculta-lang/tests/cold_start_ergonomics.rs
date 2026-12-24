@@ -149,9 +149,9 @@ fn list_comprehension_iterates_arbitrary_lists() {
         "e_num={e_num}"
     );
 
-    let big_lit = format!("[{}]", vec!["0"; 513].join(", "));
+    let big_lit = format!("[{}]", vec!["0"; 2049].join(", "));
     let e_len = err(&format!("xs = [x for x in {big_lit}]"));
-    assert!(e_len.contains("exceeds limit (512)"), "e_len={e_len}");
+    assert!(e_len.contains("exceeds limit (2048)"), "e_len={e_len}");
 }
 
 #[test]
@@ -245,10 +245,10 @@ fn statement_level_for_gives_actionable_comprehension_error() {
     let s_var = run("for = box(1, 1, 1)\nres = for | move(1, 0, 0)").expect("valid test scene");
     assert!((s_var.get_part("res").expect("res part").aabb().min.x - 0.5).abs() < 1e-6);
 
-    // Colons outside statement-level `for` headers still fail tokenization cleanly.
+    // Colons outside statement-level `for` headers and slice brackets still fail cleanly.
     assert!(err("def f() = 1:2").contains("unexpected character ':'"));
-    assert!(err("xs = [1:2 for x in []]").contains("unexpected character ':'"));
-    assert!(err("for x in [1:2]:\n    a = box(1, 1, 1)").contains("unexpected character ':'"));
+    assert!(err("xs = [1:2 for x in [0]]").contains("unexpected ':'"));
+    assert!(err("for x in [1:2]:\n    a = box(1, 1, 1)").contains("[expr for x in"));
 }
 
 #[test]

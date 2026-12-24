@@ -10,6 +10,9 @@ use smallvec::{smallvec, SmallVec};
 /// Fast exact X-scanline Jordan-curve ray-triangle parity voxelizer + Surface Nets dual contourer.
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
 /// than brute-force O(N^3 * T) winding numbers while staying 100% watertight and deterministic!
+///
+/// Uses a deterministic voxel-scale retry ladder (`[1.0, 0.87, 1.13, 0.77]`) whenever the first
+/// sample grid lands on a pinched or degenerate dual topology (#760).
 pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
     if !voxel_size.is_finite() || voxel_size < 0.0 {
         return Err(format!(
@@ -22,7 +25,38 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let bb = mesh.aabb();
     let sz = bb.size();
     let diag = sz.len().max(1e-4);
-    let mut h = if voxel_size > 1e-5 { voxel_size } else { diag / 28.0 };
+    let base_h = if voxel_size > 1e-5 { voxel_size } else { diag / 28.0 };
+
+    let mut last_err: Option<String> = None;
+    let mut fallback_mesh: Option<PolyMesh> = None;
+    for &scale in &[1.0_f64, 0.87, 1.13, 0.77] {
+        match remesh_voxel_once(mesh, base_h * scale, op_id) {
+            Ok(out) => {
+                let inv = MeshInvariants::compute(&out);
+                if inv.is_valid_solid() {
+                    return Ok(out);
+                }
+                if fallback_mesh.is_none() {
+                    fallback_mesh = Some(out);
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    if let Some(m) = fallback_mesh {
+        Ok(m)
+    } else {
+        Err(last_err.unwrap_or_else(|| "remesh produced empty surface".into()))
+    }
+}
+
+fn remesh_voxel_once(mesh: &PolyMesh, requested_h: f64, op_id: u32) -> Result<PolyMesh, String> {
+    let bb = mesh.aabb();
+    let sz = bb.size();
+    let diag = sz.len().max(1e-4);
+    let mut h = requested_h;
     let max_axis = sz.x.max(sz.y).max(sz.z);
     if max_axis / h > 128.0 {
         h = max_axis / 128.0;
@@ -289,6 +323,11 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
+    out.pivot = mesh.pivot;
+    out.render_meta = mesh.render_meta.clone();
+    out.surfaces = mesh.surfaces.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
 
     // Flat O(1) cell-to-vertex table (zero HashMap allocations!)
     let mut cell_vert = vec![u32::MAX; nx * ny * nz];
@@ -519,7 +558,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
 /// Direct half-space clipping with a planar cap when no original boundary survives the cut.
 /// Shares exact boundary vertex indices between the clipped shell and cap without 3D CSG splitting.
-fn bisect_plane_direct(
+pub(crate) fn bisect_plane_direct(
     mesh: &PolyMesh,
     dir: Vec3,
     d_plane: f64,
@@ -553,6 +592,11 @@ fn bisect_plane_direct(
 
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+    out.pivot = mesh.pivot;
+    out.render_meta = mesh.render_meta.clone();
+    out.surfaces = mesh.surfaces.clone();
     let mut vert_map: Vec<Option<usize>> = vec![None; mesh.verts.len()];
     let mut edge_cut: std::collections::BTreeMap<(usize, usize), usize> =
         std::collections::BTreeMap::new();
@@ -599,16 +643,20 @@ fn bisect_plane_direct(
         idx
     };
 
-    // Clip every triangulated face of `mesh`, preserving original material & face tag.
+    // Clip every triangulated face of `mesh`, preserving original material, surface, lineage & tags.
     for fi in 0..mesh.faces.len() {
         let mat_id = mesh.faces[fi].mat_id;
         let tags = mesh.faces[fi].tags.clone();
         let face_op = mesh.faces[fi].op_id;
+        let face_lineage = mesh.faces[fi].lineage;
+        let face_surface = mesh.faces[fi].surface;
         let emit = |out: &mut PolyMesh, a: usize, b: usize, c: usize| {
             if a != b && b != c && c != a {
                 let id = out.add_face(smallvec![a, b, c], face_op, None);
                 out.faces[id].mat_id = mat_id;
                 out.faces[id].tags = tags.clone();
+                out.faces[id].lineage = face_lineage;
+                out.faces[id].surface = face_surface;
             }
         };
         for tri in mesh.triangulate_face(fi) {

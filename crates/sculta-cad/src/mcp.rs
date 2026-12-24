@@ -16,8 +16,10 @@ use crate::step_import::{import_step_bytes, inspect_step_bytes};
 use crate::{export_scene_to_path, load_cad_path_or_inline_with_roots, LoadedCadInput};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub fn tools_list_json() -> Value {
     json!([
@@ -118,20 +120,148 @@ pub fn tools_list_json() -> Value {
                 },
                 "required": ["input"]
             }
+        },
+        {
+            "name": "cad_solve_sketch",
+            "description": "Solve a dimensioned 2D parametric sketch (points, circles, rects + geometric/distance/symmetry/tangency constraints), returning solved coordinates, remaining degrees of freedom, reference dimensions, or conflicting constraint names.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entities": { "type": "array", "items": { "type": "object" } },
+                    "constraints": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["entities", "constraints"]
+            }
+        },
+        {
+            "name": "cad_resolve_workplane",
+            "description": "Resolve persistent face-attached workplane references against a Sculta scene, reporting resolved local frames or split/ambiguous/missing face diagnostics with affected feature IDs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Path to .sculta/.step file or inline Sculta-Pipe script" },
+                    "references": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["input", "references"]
+            }
         }
     ])
 }
 
+/// Extract `--log PATH` / `--log=PATH` (or `SCULTA_MCP_LOG`), returning `(log_path, remaining_args)`.
+///
+/// # Errors
+/// Returns an error if `--log` is given with a missing or empty value.
+pub fn extract_log_arg(
+    args: &[String],
+    env_log: Option<String>,
+) -> std::result::Result<(Option<PathBuf>, Vec<String>), String> {
+    let mut log_path: Option<PathBuf> = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if s == "--log" {
+            let Some(val) = args.get(i + 1).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+                return Err("--log requires a file path".into());
+            };
+            log_path = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = s.strip_prefix("--log=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err("--log= requires a non-empty file path".into());
+            }
+            log_path = Some(PathBuf::from(trimmed));
+            i += 1;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if log_path.is_none() {
+        log_path = env_log
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+    }
+    Ok((log_path, rest))
+}
+
+fn append_journal(
+    log_path: &Path,
+    rec_seq: u64,
+    tool: &str,
+    args: &Value,
+    resp: &Value,
+    elapsed_ms: f64,
+    is_retry: bool,
+) -> io::Result<()> {
+    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let result = resp.get("result");
+    let is_error = result
+        .and_then(|r| r.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(resp.get("error").is_some());
+    let text = result
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|b| b.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let args_bytes = serde_json::to_string(args).map(|s| s.len()).unwrap_or(0);
+    let code_bytes = args.get("input").and_then(Value::as_str).map_or(0, str::len);
+    let summary = text.lines().next().unwrap_or("");
+    let entry = json!({
+        "rec": format!("r{rec_seq}"),
+        "server": "sculta-cad",
+        "tool": tool,
+        "rev": 0,
+        "ms": (elapsed_ms * 100.0).round() / 100.0,
+        "ok": !is_error,
+        "stale_render": false,
+        "stale_export": false,
+        "images": 0,
+        "args": args,
+        "summary": summary,
+        "text": text,
+        "telemetry": {
+            "args_bytes": args_bytes,
+            "code_bytes": code_bytes,
+            "resp_text_bytes": text.len(),
+            "image_bytes": 0,
+            "image_dims": [],
+            "is_retry": is_retry,
+        },
+    });
+    let mut file = OpenOptions::new().create(true).append(true).open(log_path)?;
+    writeln!(file, "{entry}")
+}
+
 /// Run the JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub fn run_stdio_server() -> io::Result<()> {
-    run_stdio_server_with_roots(&[])
+    run_stdio_server_with_roots_and_log(&[], None)
 }
 
 /// Run the stdio server with tool file reads and writes limited to `roots` (empty = unrestricted).
 pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
+    run_stdio_server_with_roots_and_log(roots, None)
+}
+
+/// Run the stdio server with file access limited to `roots` and optional JSONL session journaling.
+pub fn run_stdio_server_with_roots_and_log(
+    roots: &[PathBuf],
+    log_path: Option<&Path>,
+) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut rec_seq: u64 = 0;
+    let mut prev_failed = false;
+    let mut journal_warned = false;
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -152,7 +282,37 @@ pub fn run_stdio_server_with_roots(roots: &[PathBuf]) -> io::Result<()> {
                 continue;
             }
         };
+        let t0 = Instant::now();
         if let Some(resp) = handle_request_with_roots(&req, roots) {
+            if let Some(lp) = log_path {
+                if req.get("method").and_then(Value::as_str) == Some("tools/call") {
+                    rec_seq += 1;
+                    let params = req.get("params").unwrap_or(&Value::Null);
+                    let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = params.get("arguments").unwrap_or(&Value::Null);
+                    let is_err = resp
+                        .get("result")
+                        .and_then(|r| r.get("isError"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(resp.get("error").is_some());
+                    let is_retry = prev_failed && !is_err;
+                    prev_failed = is_err;
+                    if let Err(err) = append_journal(
+                        lp,
+                        rec_seq,
+                        tool,
+                        args,
+                        &resp,
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        is_retry,
+                    ) {
+                        if !journal_warned {
+                            journal_warned = true;
+                            eprintln!("WARN: could not write MCP journal '{}': {err}", lp.display());
+                        }
+                    }
+                }
+            }
             writeln!(out, "{resp}")?;
             out.flush()?;
         }
@@ -208,7 +368,7 @@ pub fn handle_request_with_roots(req: &Value, roots: &[PathBuf]) -> Option<Value
                 Ok(val) => (val, false),
                 Err(msg) => (json!({ "error": msg }), true),
             };
-            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -238,6 +398,8 @@ fn dispatch_tool(
         "cad_iso_fit" => tool_iso_fit(args),
         "cad_params" => tool_params(args, roots),
         "cad_probe" => tool_probe(args, roots),
+        "cad_solve_sketch" => tool_solve_sketch(args),
+        "cad_resolve_workplane" => tool_resolve_workplane(args, roots),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -253,7 +415,8 @@ fn load_step_bytes_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<V
         return Ok(trimmed.as_bytes().to_vec());
     }
     check_root(roots, trimmed, "input path")?;
-    std::fs::read(Path::new(trimmed)).map_err(|e| format!("failed to read '{trimmed}': {e}"))
+    crate::step_import::read_step_file_bounded(Path::new(trimmed))
+        .map_err(|e| format!("failed to read '{trimmed}': {e}"))
 }
 
 fn load_script_text_arg(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
@@ -456,6 +619,37 @@ fn tool_probe(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, Str
         }
     };
     serde_json::to_value(hit).map_err(|e| e.to_string())
+}
+
+fn tool_solve_sketch(args: &Value) -> std::result::Result<Value, String> {
+    let spec: crate::sketch_solver::SketchSpec =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid sketch spec: {e}"))?;
+    let res = crate::sketch_solver::solve_sketch(&spec).map_err(|e| e.to_string())?;
+    serde_json::to_value(res).map_err(|e| e.to_string())
+}
+
+fn tool_resolve_workplane(
+    args: &Value,
+    roots: &[PathBuf],
+) -> std::result::Result<Value, String> {
+    let input = req_str(args, "input")?;
+    let refs_val = args
+        .get("references")
+        .ok_or_else(|| "missing required 'references' array".to_string())?;
+    let refs: Vec<crate::workplane::FaceReference> =
+        serde_json::from_value(refs_val.clone()).map_err(|e| format!("invalid references: {e}"))?;
+    let loaded = load_cad_path_or_inline_with_roots(input, roots).map_err(|e| e.to_string())?;
+    let scene = match loaded {
+        LoadedCadInput::Scene(s) => s,
+        LoadedCadInput::Mesh(m) => {
+            let mut s = sculta_core::Scene::new();
+            s.strict_manifold = false;
+            s.set_part("part", m).map_err(|e| e.to_string())?;
+            s
+        }
+    };
+    let resolutions = crate::workplane::verify_workplane_references(&scene, &refs);
+    serde_json::to_value(json!({ "resolutions": resolutions })).map_err(|e| e.to_string())
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String> {

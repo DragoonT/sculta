@@ -5,9 +5,9 @@
 use sculta_cad::{
     audit_cnc_mesh, audit_cnc_scene, compute_iso_fit, diff_params, eval_with_params,
     export_scene_to_path, extract_params, import_step_bytes, inspect_step_bytes,
-    list_metric_fasteners, load_cad_path, lookup_metric_fastener, mcp, probe_mesh_surface,
-    probe_scene_surface, CadError, CncCheckStatus, CncMachine, CncMaterial, CncOptions,
-    LoadedCadInput, ProbedSurfaceKind,
+    list_metric_fasteners, load_cad_conversion, load_cad_path, lookup_metric_fastener, mcp,
+    probe_mesh_surface, probe_scene_surface, CadError, CncCheckStatus, CncMachine, CncMaterial,
+    CncOptions, LoadedCadInput, ProbedSurfaceKind,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -62,12 +62,13 @@ fn print_help() {
          USAGE:\n\
            sculta-cad inspect-step <file.step> [--json]\n\
            sculta-cad import-step <file.step> [--out <path.(glb|step|3mf|stl|obj|svg|png)>] [--view quad|iso|front|top] [--size <px>] [--no-strict] [--json]\n\
+           sculta-cad convert <input.(step|stp|sculta|glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg|blend)> [<output> | -o a,b,...] [--from FMT] [--to FMT] [--dialect pipe|compact] [--from-unit UNIT] [--to-unit|--unit UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot P] [--smooth DEG] [--size PX] [--view VIEW] [--json]\n\
            sculta-cad cnc-check <file.(sculta|step|glb|obj|stl)> [--machine 3axis|5axis|lathe] [--material alu6061|steel304|brass360|delrin] [--min-endmill-r <mm>] [--scale <f64>] [--json]\n\
            sculta-cad fit <nominal_mm> <hole_band> <shaft_band> [--json]\n\
            sculta-cad hardware [<M2..M12>] [--json]\n\
            sculta-cad params <script.sculta> [--set <name>=<val>]... [--no-bounds] [--out <path>] [--view <v>] [--size <px>] [--json]\n\
            sculta-cad probe <file.(sculta|step|glb|obj|stl)> --point <x,y,z> [--part <name>] [--json]\n\
-           sculta-cad --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
+           sculta-cad --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal\n\
            sculta-cad --version\n\
            sculta-cad --help",
         env!("CARGO_PKG_VERSION")
@@ -85,8 +86,16 @@ fn main() {
         return;
     }
     if args[0] == "--mcp" {
+        let (log_path, root_args) =
+            match mcp::extract_log_arg(&args[1..], std::env::var("SCULTA_MCP_LOG").ok()) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(ExitCode::UsageErr as i32);
+                }
+            };
         let roots = match sculta_core::fs_roots::parse_mcp_root_args(
-            &args[1..],
+            &root_args,
             std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
         ) {
             Ok(r) => r,
@@ -95,7 +104,7 @@ fn main() {
                 process::exit(ExitCode::UsageErr as i32);
             }
         };
-        if let Err(e) = mcp::run_stdio_server_with_roots(&roots) {
+        if let Err(e) = mcp::run_stdio_server_with_roots_and_log(&roots, log_path.as_deref()) {
             eprintln!("error: MCP stdio I/O failed: {e}");
             process::exit(ExitCode::RuntimeErr as i32);
         }
@@ -105,6 +114,7 @@ fn main() {
     let result = match args[0].as_str() {
         "inspect-step" => cmd_inspect_step(&args[1..]),
         "import-step" => cmd_import_step(&args[1..]),
+        "convert" => cmd_convert(&args[1..]),
         "cnc-check" => cmd_cnc_check(&args[1..]),
         "fit" => cmd_fit(&args[1..]),
         "hardware" => cmd_hardware(&args[1..]),
@@ -139,7 +149,7 @@ fn cmd_inspect_step(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
         }
     }
     let path = input.ok_or_else(|| CliErr::usage("missing <file.step>"))?;
-    let bytes = std::fs::read(&path).map_err(|e| CliErr::runtime(format!("read '{path}': {e}")))?;
+    let bytes = sculta_cad::read_step_file_bounded(Path::new(&path))?;
     let summary = inspect_step_bytes(&bytes)?;
     if json_out {
         println!(
@@ -157,20 +167,11 @@ fn cmd_inspect_step(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
             summary.colors.len()
         );
         for s in &summary.solids {
-            let surfs: Vec<String> = s
-                .surfaces
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
+            let surfs: Vec<String> = s.surfaces.iter().map(|(k, v)| format!("{k}={v}")).collect();
             let col = s
                 .color
                 .as_ref()
-                .map(|c| {
-                    format!(
-                        " color=({:.2},{:.2},{:.2})",
-                        c.rgb[0], c.rgb[1], c.rgb[2]
-                    )
-                })
+                .map(|c| format!(" color=({:.2},{:.2},{:.2})", c.rgb[0], c.rgb[1], c.rgb[2]))
                 .unwrap_or_default();
             println!(
                 "  - {} (faces={}{}): {}",
@@ -234,7 +235,7 @@ fn cmd_import_step(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
     }
 
     let path = input.ok_or_else(|| CliErr::usage("missing <file.step>"))?;
-    let bytes = std::fs::read(&path).map_err(|e| CliErr::runtime(format!("read '{path}': {e}")))?;
+    let bytes = sculta_cad::read_step_file_bounded(Path::new(&path))?;
     let imported = import_step_bytes(&bytes)?;
     let part_names: Vec<String> = imported.scene.part_names();
     // Skipped faces or an open shell: strict (default) refuses to export, like `sculta --strict`.
@@ -363,8 +364,13 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
         );
     } else {
         for report in &reports {
+            let undercut_str = if report.undercut_area_mm2 > 1e-4 {
+                format!("  undercut_area={:.2} mm²", report.undercut_area_mm2)
+            } else {
+                String::new()
+            };
             println!(
-                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}  size=[{:.1} x {:.1} x {:.1} mm]",
+                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}{undercut_str}  size=[{:.1} x {:.1} x {:.1} mm]",
                 report.part_name,
                 report.machine.label(),
                 report.material,
@@ -374,6 +380,16 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
                 report.size_mm[1],
                 report.size_mm[2]
             );
+            if let Some(acc) = &report.accessibility {
+                let dirs: Vec<&str> = acc.setup_directions.iter().map(|d| d.label()).collect();
+                println!(
+                    "  machined faces: {} (excluded {} stock-envelope; rule: {})  dirs=[{}]",
+                    acc.machined_faces,
+                    acc.stock_envelope_faces,
+                    acc.machined_face_rule,
+                    dirs.join(", ")
+                );
+            }
             for c in &report.checks {
                 let badge = match c.status {
                     CncCheckStatus::Pass => "PASS",
@@ -428,11 +444,7 @@ fn cmd_fit(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
         );
         println!(
             "  Hole  {}: {:+.1} .. {:+.1} um ({:.4} .. {:.4} mm)",
-            fit.hole.symbol,
-            fit.hole.lower_um,
-            fit.hole.upper_um,
-            fit.hole.min_mm,
-            fit.hole.max_mm
+            fit.hole.symbol, fit.hole.lower_um, fit.hole.upper_um, fit.hole.min_mm, fit.hole.max_mm
         );
         println!(
             "  Shaft {}: {:+.1} .. {:+.1} um ({:.4} .. {:.4} mm)",
@@ -575,8 +587,8 @@ fn cmd_params(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
     }
 
     let path = input.ok_or_else(|| CliErr::usage("missing <script.sculta>"))?;
-    let script =
-        std::fs::read_to_string(&path).map_err(|e| CliErr::runtime(format!("read '{path}': {e}")))?;
+    let script = std::fs::read_to_string(&path)
+        .map_err(|e| CliErr::runtime(format!("read '{path}': {e}")))?;
     let baseline = extract_params(&script);
     let deltas = diff_params(&baseline, &overrides);
 
@@ -627,7 +639,10 @@ fn cmd_params(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
             deltas.len()
         );
         for d in &deltas {
-            println!("  {} : {} -> {} ({:+.3})", d.name, d.baseline, d.current, d.delta);
+            println!(
+                "  {} : {} -> {} ({:+.3})",
+                d.name, d.baseline, d.current, d.delta
+            );
         }
         if let Some((out_p, written)) = exported {
             println!("Wrote {out_p} ({written} bytes)");
@@ -696,7 +711,10 @@ fn cmd_probe(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
     } else {
         let surf_desc = match &hit.surface {
             ProbedSurfaceKind::Plane { normal } => {
-                format!("Plane n=({:.2},{:.2},{:.2})", normal[0], normal[1], normal[2])
+                format!(
+                    "Plane n=({:.2},{:.2},{:.2})",
+                    normal[0], normal[1], normal[2]
+                )
             }
             ProbedSurfaceKind::Cylinder {
                 diameter,
@@ -728,6 +746,256 @@ fn cmd_probe(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
             hit.closest_point[2],
             surf_desc
         );
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn cmd_convert(args: &[String]) -> Result<ExitCode, CliErr> {
+    use sculta_core::convert::export_loaded_to_file;
+    use sculta_core::{ConvertOptions, Encoding, Format, PartMode, Pivot, Unit, UpAxis};
+    use sculta_lang::Dialect;
+    use std::path::PathBuf;
+
+    let mut opts = ConvertOptions::new();
+    let mut from_fmt: Option<String> = None;
+    let mut to_fmt: Option<Format> = None;
+    let mut dialect = Dialect::Pipe;
+    let mut as_json = false;
+    let mut out_paths: Vec<PathBuf> = Vec::new();
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--from requires a format"))?;
+                from_fmt = Some(v.clone());
+                i += 2;
+            }
+            "--to" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--to requires a format"))?;
+                to_fmt = Some(Format::from_extension(v).map_err(|e| CliErr::usage(e.to_string()))?);
+                i += 2;
+            }
+            "--dialect" | "-d" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--dialect requires pipe|compact"))?;
+                dialect = Dialect::parse_name(v).map_err(CliErr::usage)?;
+                i += 2;
+            }
+            "--from-unit" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--from-unit requires a unit"))?;
+                opts.from_unit = Some(Unit::parse(v).map_err(CliErr::usage)?);
+                i += 2;
+            }
+            "--to-unit" | "--unit" | "-u" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--to-unit requires a unit"))?;
+                opts.to_unit = Some(Unit::parse(v).map_err(CliErr::usage)?);
+                i += 2;
+            }
+            "--from-up" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--from-up requires auto|y|z"))?;
+                opts.from_up = UpAxis::parse(v).map_err(|e| CliErr::usage(e.to_string()))?;
+                i += 2;
+            }
+            "--to-up" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--to-up requires auto|y|z"))?;
+                opts.to_up = UpAxis::parse(v).map_err(|e| CliErr::usage(e.to_string()))?;
+                i += 2;
+            }
+            "--merge" => {
+                opts.parts = PartMode::Merge;
+                i += 1;
+            }
+            "--repair" => {
+                opts.repair = true;
+                i += 1;
+            }
+            "--ascii" => {
+                opts.encoding = Encoding::Ascii;
+                i += 1;
+            }
+            "--binary" => {
+                opts.encoding = Encoding::Binary;
+                i += 1;
+            }
+            "--extrude" => {
+                let v = args.get(i + 1).ok_or_else(|| {
+                    CliErr::usage("--extrude requires a non-zero finite thickness")
+                })?;
+                let d = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && d.abs() > 1e-9)
+                    .ok_or_else(|| CliErr::usage(format!("invalid --extrude '{v}'")))?;
+                opts.extrude_depth = d;
+                i += 2;
+            }
+            "--section" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--section requires a finite Z elevation"))?;
+                let z = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|z| z.is_finite())
+                    .ok_or_else(|| CliErr::usage(format!("invalid --section '{v}'")))?;
+                opts.section_z = Some(z);
+                i += 2;
+            }
+            "--voxel-res" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--voxel-res requires an integer in 4..=128"))?;
+                let res = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (4..=128).contains(n))
+                    .ok_or_else(|| {
+                        CliErr::usage(format!("invalid --voxel-res '{v}' (expected 4..=128)"))
+                    })?;
+                opts.voxel_res = res;
+                i += 2;
+            }
+            "--pivot" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--pivot requires origin|center|base"))?;
+                opts.export_settings.pivot = Pivot::parse(v).map_err(CliErr::usage)?;
+                i += 2;
+            }
+            "--smooth" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--smooth requires an angle in degrees"))?;
+                let deg = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .ok_or_else(|| CliErr::usage(format!("invalid --smooth '{v}'")))?;
+                opts.export_settings.smooth_deg = Some(deg.min(180.0));
+                i += 2;
+            }
+            "--size" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| CliErr::usage("--size requires pixel integer"))?;
+                let px = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| CliErr::usage(format!("invalid --size '{v}'")))?;
+                opts.render_size = px;
+                i += 2;
+            }
+            "--view" => {
+                let v = args.get(i + 1).ok_or_else(|| {
+                    CliErr::usage("--view requires quad|front|back|right|left|top|iso")
+                })?;
+                opts.render_view = v.clone();
+                i += 2;
+            }
+            "--out" | "-o" => {
+                let v = args.get(i + 1).ok_or_else(|| {
+                    CliErr::usage("--out requires one or more comma-separated paths")
+                })?;
+                for part in v.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        return Err(CliErr::usage(format!(
+                            "--out list contains empty path ('{v}')"
+                        )));
+                    }
+                    out_paths.push(PathBuf::from(p));
+                }
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(CliErr::usage(format!("unknown flag '{arg}' for convert")));
+            }
+            arg => {
+                pos.push(arg);
+                i += 1;
+            }
+        }
+    }
+    let input_path = match pos.len() {
+        1 => PathBuf::from(pos[0]),
+        2 => {
+            out_paths.push(PathBuf::from(pos[1]));
+            PathBuf::from(pos[0])
+        }
+        _ => {
+            return Err(CliErr::usage(
+                "usage: sculta-cad convert <input> [<output> | -o a,b,...] [options]",
+            ));
+        }
+    };
+    if out_paths.is_empty() {
+        return Err(CliErr::usage(
+            "sculta-cad convert requires an output path (positional or --out/-o)",
+        ));
+    }
+
+    let loaded = load_cad_conversion(&input_path, from_fmt.as_deref(), dialect, &opts)?;
+    let mut reports = Vec::with_capacity(out_paths.len());
+    for out in &out_paths {
+        let rep = export_loaded_to_file(&loaded, out, to_fmt, &opts)
+            .map_err(|e| CliErr::runtime(e.to_string()))?;
+        reports.push((out.clone(), rep));
+    }
+
+    if as_json {
+        if reports.len() == 1 {
+            println!("{}", json!(reports[0].1));
+        } else {
+            let arr: Vec<serde_json::Value> = reports
+                .iter()
+                .map(|(p, r)| {
+                    let mut v = json!(r);
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("output".into(), json!(p.display().to_string()));
+                    }
+                    v
+                })
+                .collect();
+            println!("{}", json!({ "ok": true, "outputs": arr }));
+        }
+    } else {
+        for (out, rep) in &reports {
+            let wt = if rep.watertight { "ok" } else { "OPEN" };
+            println!(
+                "OK {} -> {} ({} -> {}) parts={} V={} F={} WT={wt} size=[{:.2},{:.2},{:.2}] -> {} ({} B)",
+                rep.input_format,
+                rep.output_format,
+                rep.source_unit,
+                rep.target_unit,
+                rep.parts,
+                rep.verts,
+                rep.faces,
+                rep.size[0],
+                rep.size[1],
+                rep.size[2],
+                out.display(),
+                rep.bytes_written
+            );
+        }
     }
     Ok(ExitCode::Ok)
 }

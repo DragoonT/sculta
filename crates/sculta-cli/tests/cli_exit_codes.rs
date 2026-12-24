@@ -247,14 +247,14 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    // Reject unsupported extensions before writing any files.
+    // --render writes PNG (or JPEG when enabled) and --draw writes SVG/PDF/DXF; reject unsupported extensions before writing any files.
     let cases: Vec<(Vec<String>, &str, &str)> = vec![
         (vec!["eval".into(), "--render".into(), p("shot.jpg")], "--render expects a .png path", "shot.jpg"),
         (vec!["eval".into(), "--render".into(), p("shot")], "--render expects a .png path", "shot"),
-        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg path", "sheet.png"),
-        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.pdf")], "--draw expects a .svg path", "scene.pdf"),
+        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg, .pdf, or .dxf path", "sheet.png"),
+        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.jpg")], "--draw expects a .svg, .pdf, or .dxf path", "scene.jpg"),
         (vec!["render".into(), "--out".into(), p("r.jpg")], "--out expects a .png path", "r.jpg"),
-        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg path", "d.png"),
+        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg, .pdf, or .dxf path", "d.png"),
     ];
     for (args, msg, file) in cases {
         if file.ends_with(".jpg") && sculta_core::render::PreviewFormat::JPEG_ENABLED {
@@ -279,7 +279,7 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
         }
     }
 
-    // The matching extension is accepted in any case.
+    // The matching extensions are accepted in any case (including vector .pdf blueprints, #338).
     let (code, _, stderr) = run_sculta(
         &["eval", "--render", &p("ok.PNG"), "--draw", &p("ok.Svg"), "-"],
         "a = box(1, 1, 1)\n",
@@ -287,6 +287,12 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(std::fs::read(dir.join("ok.PNG")).unwrap().starts_with(b"\x89PNG"));
     assert!(std::fs::read_to_string(dir.join("ok.Svg")).unwrap().contains("<svg"));
+    let (code_pdf, _, stderr_pdf) = run_sculta(
+        &["eval", "--draw", &p("ok.PDF"), "-"],
+        "a = box(1, 1, 1)\n",
+    );
+    assert_eq!(code_pdf, 0, "stderr={stderr_pdf}");
+    assert!(std::fs::read(dir.join("ok.PDF")).unwrap().starts_with(b"%PDF-1.4"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -321,4 +327,62 @@ fn preview_options_and_dash_prefixed_scripts() {
         assert_eq!(direct, std::fs::read(dir.join("reference.png")).unwrap());
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn issue_757_doctor_reports_env_and_validates_mcp_root() {
+    let dir = std::env::temp_dir().join(format!("sculta-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Text + JSON mode with valid SCULTA_MCP_ROOT.
+    let text_out = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .arg("doctor")
+        .env("SCULTA_MCP_ROOT", &dir)
+        .output()
+        .unwrap();
+    assert!(text_out.status.success(), "{}", String::from_utf8_lossy(&text_out.stderr));
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(stdout.contains("sculta doctor") && stdout.contains("mcp_root: ok"), "{stdout}");
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .args(["doctor", "--json"])
+        .env("SCULTA_MCP_ROOT", &dir)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "{}", String::from_utf8_lossy(&json_out.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["mcp_root"]["status"], "ok");
+    assert!(parsed["cli"]["version"].as_str().is_some());
+
+    // 2. Missing optional tools (empty PATH) still succeeds.
+    let empty_path = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .args(["doctor", "--json"])
+        .env("PATH", "")
+        .env_remove("SCULTA_MCP_ROOT")
+        .output()
+        .unwrap();
+    assert!(empty_path.status.success());
+    let ep: serde_json::Value = serde_json::from_slice(&empty_path.stdout).unwrap();
+    assert_eq!(ep["ok"], true);
+    assert_eq!(ep["node"]["present"], false);
+
+    // 3. Nonexistent SCULTA_MCP_ROOT fails with exit 1.
+    let missing_dir = dir.join("does-not-exist");
+    let bad_root = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .args(["doctor", "--json"])
+        .env("SCULTA_MCP_ROOT", &missing_dir)
+        .output()
+        .unwrap();
+    assert_eq!(bad_root.status.code(), Some(1));
+    let br: serde_json::Value = serde_json::from_slice(&bad_root.stdout).unwrap();
+    assert_eq!(br["ok"], false);
+    assert_eq!(br["mcp_root"]["status"], "error");
+
+    // 4. Unknown flag exits 2.
+    let (code, _, stderr) = run_sculta(&["doctor", "--bogus"], "");
+    assert_eq!(code, 2, "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

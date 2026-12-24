@@ -143,3 +143,104 @@ fn json_output_says_when_only_the_last_part_was_written() {
         assert!(scene["warnings"].is_null() || scene["warnings"] == serde_json::json!([]));
     }
 }
+
+#[test]
+fn unsupported_later_format_preserves_existing_output() {
+    let saved = tmp_glb("preserved");
+    let bad = saved.with_extension("fbx");
+    std::fs::write(&saved, b"previous export").expect("write fixture");
+    for mode in ["--strict", "--scene"] {
+        let paths = format!("{},{}", saved.display(), bad.display());
+        let (code, err) = run_sculta(&["eval", mode, "-o", &paths], "p = box(1,1,1)\n");
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains(&bad.display().to_string()) && err.contains("export .glb"), "{err}");
+        assert_eq!(std::fs::read(&saved).expect("read fixture"), b"previous export");
+        assert!(!bad.exists());
+    }
+    std::fs::remove_file(saved).expect("remove fixture");
+}
+
+#[test]
+fn issue_808_cli_export_note_lists_omitted_parts_and_instances() {
+    let out_mix = tmp_glb("808_mix");
+    let (code, err) = run_sculta(
+        &["eval", "--strict", "--out", out_mix.to_str().unwrap(), "-"],
+        "a = box(1,1,1)\n_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n",
+    );
+    let _ = std::fs::remove_file(&out_mix);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("only the last part ('a')")
+            && err.contains("omitted: s_0, s_1")
+            && err.contains("--scene"),
+        "{err}"
+    );
+
+    let out_inst = tmp_glb("808_instonly");
+    let (code, err) = run_sculta(
+        &["eval", "--strict", "--out", out_inst.to_str().unwrap(), "-"],
+        "_s = box(0.5,0.5,0.5)\ninst(_s, at=[(2,0,0), (4,0,0)])\n",
+    );
+    let _ = std::fs::remove_file(&out_inst);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("NOTE:"), "instance-only scene already exports all instances: {err}");
+}
+
+#[test]
+fn issue_849_public_mesh_list_warns_even_when_empty_scene_export_fails() {
+    let out_obj = std::env::temp_dir().join(format!(
+        "sculta_issue_849_empty_list_{}.obj",
+        std::process::id()
+    ));
+    let script = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n";
+    let (code, err) = run_sculta(
+        &["eval", "--scene", "--out", out_obj.to_str().unwrap(), "-"],
+        script,
+    );
+    let _ = std::fs::remove_file(&out_obj);
+    assert_eq!(code, 1, "exporting a list-only scene should exit 1: {err}");
+    assert!(
+        err.contains("WARN:") && err.contains("holds a list of meshes") && err.contains("union([...])"),
+        "expected mesh-list warning before EmptyScene error, got:\n{err}"
+    );
+    assert!(
+        err.contains("scene has no parts to export"),
+        "expected EmptyScene error, got:\n{err}"
+    );
+
+    let out_json = Command::new(env!("CARGO_BIN_EXE_sculta"))
+        .args([
+            "eval",
+            "--scene",
+            "--json",
+            "--out",
+            out_obj.to_str().unwrap(),
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sculta");
+    {
+        let mut child = out_json;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let json: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid json error payload");
+        assert_eq!(json["ok"], false);
+        let warnings = json["warnings"].as_array().expect("warnings array in JSON error");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("holds a list of meshes"))),
+            "expected mesh-list warning in JSON error: {json}"
+        );
+    }
+}

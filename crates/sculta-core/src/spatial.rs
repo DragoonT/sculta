@@ -3,11 +3,84 @@
 //! - `section_z(mesh, z)`: exact 2D horizontal cross-section area, perimeter, loop count, and bounds
 //! - `align_mesh` & `place_on_mesh`: relational placement eliminating manual offset arithmetic.
 
+use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::bvh4::Bvh4;
+use crate::features::{cylinder_axial_span, group_cylinder_faces};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+
+/// Whether a clearance evaluation used exact analytic cylinder surfaces or fell back to mesh triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearanceSource {
+    Analytic,
+    Mesh,
+}
+
+impl ClearanceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Analytic => "analytic",
+            Self::Mesh => "mesh",
+        }
+    }
+}
+
+/// Opt-in coaxial analytic clearance report that marks whether exact analytic cylinders
+/// or mesh triangle distance produced the result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticClearanceReport {
+    pub source: ClearanceSource,
+    pub min_distance: f64,
+    pub intersecting: bool,
+    #[serde(default)]
+    pub flush_contact: bool,
+    /// `|R_bore - R_shaft|` when `source == ClearanceSource::Analytic`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_diff: Option<f64>,
+    /// Perpendicular distance between bore and shaft axes when `source == ClearanceSource::Analytic`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_offset: Option<f64>,
+    /// Exact analytic bore radius when `source == ClearanceSource::Analytic`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bore_radius: Option<f64>,
+    /// Exact analytic shaft radius when `source == ClearanceSource::Analytic`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shaft_radius: Option<f64>,
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+    pub aabb_gap: [f64; 3],
+}
+
+impl AnalyticClearanceReport {
+    pub fn summary(&self, a_name: &str, b_name: &str) -> String {
+        let tag = self.source.as_str();
+        let analytic_detail = match (self.radius_diff, self.axis_offset) {
+            (Some(rd), Some(ao)) => format!(" radius_diff={rd:.4} axis_offset={ao:.4}"),
+            _ => String::new(),
+        };
+        if self.intersecting {
+            format!(
+                "clearance({a_name}, {b_name}) [{tag}]: INTERSECTING (min_dist=0.0000{analytic_detail}, aabb_gap=[{:.3},{:.3},{:.3}])",
+                self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
+            )
+        } else if self.flush_contact {
+            format!(
+                "clearance({a_name}, {b_name}) [{tag}]: CONTACT (min_dist=0.0000{analytic_detail}, aabb_gap=[{:.3},{:.3},{:.3}])",
+                self.aabb_gap[0], self.aabb_gap[1], self.aabb_gap[2]
+            )
+        } else {
+            format!(
+                "clearance({a_name}, {b_name}) [{tag}]: CLEAR min_dist={:.4}{analytic_detail} closest_a=[{:.3},{:.3},{:.3}] closest_b=[{:.3},{:.3},{:.3}]",
+                self.min_distance,
+                self.closest_a[0], self.closest_a[1], self.closest_a[2],
+                self.closest_b[0], self.closest_b[1], self.closest_b[2],
+            )
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClearanceReport {
@@ -705,10 +778,11 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
     let ov_z = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
     let flush_eps = 1e-4 * scale;
     let aabb_strictly_overlaps = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
-    let contained = d2.is_finite()
+    let touching = d2 < contact_eps2;
+    let contained = !touching
+        && d2.is_finite()
         && aabb_strictly_overlaps
         && (has_contained_component(a, &tris_b, &bbb) || has_contained_component(b, &tris_a, &bba));
-    let touching = d2 < contact_eps2;
 
     let (intersecting, flush_contact) = if contained {
         (true, false)
@@ -735,6 +809,439 @@ pub fn clearance(a: &PolyMesh, b: &PolyMesh) -> ClearanceReport {
         closest_b: pb.to_array(),
         aabb_gap: gap,
     }
+}
+
+struct AnalyticCylRecord {
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    is_bore: bool,
+    t_min: f64,
+    t_max: f64,
+    faces: Vec<usize>,
+    inner_poly_r: f64,
+}
+
+fn canonical_cyl_axis(a: Vec3) -> Vec3 {
+    let u = a.normalized();
+    if u.len_sq() < 0.5 {
+        return Vec3::Z;
+    }
+    let (ax, ay, az) = (u.x.abs(), u.y.abs(), u.z.abs());
+    let sign = if az >= ay && az >= ax {
+        if u.z < 0.0 { -1.0 } else { 1.0 }
+    } else if ay >= ax {
+        if u.y < 0.0 { -1.0 } else { 1.0 }
+    } else if u.x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    u * sign
+}
+
+fn extract_analytic_cylinders(mesh: &PolyMesh) -> Vec<AnalyticCylRecord> {
+    if mesh.surfaces.is_empty() || mesh.faces.is_empty() {
+        return Vec::new();
+    }
+    let bb = mesh.aabb();
+    let diag = bb.size().len().max(1e-9);
+    let merge_tol = (1e-4 * diag).max(1e-7);
+
+    let groups = group_cylinder_faces(mesh, &|fi| mesh.faces[fi].verts.len() >= 3, merge_tol);
+
+    let mut out = Vec::new();
+    for g in groups {
+        let AnalyticSurface::Cylinder {
+            origin,
+            axis: raw_axis,
+            radius,
+            ..
+        } = g.surf
+        else {
+            continue;
+        };
+        if !radius.is_finite() || radius <= 1e-9 {
+            continue;
+        }
+        let axis = canonical_cyl_axis(raw_axis);
+        let Some((t_min, t_max)) = cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
+        else {
+            continue;
+        };
+        if !(t_max - t_min).is_finite() || t_max - t_min <= 1e-9 {
+            continue;
+        }
+        // Compute minimum radial distance from cylinder axis to any edge midpoint of `g.faces`
+        // (equals the polygon apothem R * cos(pi / segs) for a regular prism bore).
+        let mut inner_poly_r = radius;
+        for &fi in &g.faces {
+            let fv = &mesh.faces[fi].verts;
+            for i in 0..fv.len() {
+                let p0 = mesh.verts[fv[i]];
+                let p1 = mesh.verts[fv[(i + 1) % fv.len()]];
+                if (p1.dot(axis) - p0.dot(axis)).abs() <= 1e-4 * diag {
+                    let mid = (p0 + p1) * 0.5;
+                    let d = mid - origin;
+                    let mr = (d - axis * d.dot(axis)).len();
+                    if mr > 1e-9 && mr < inner_poly_r {
+                        inner_poly_r = mr;
+                    }
+                }
+            }
+        }
+        out.push(AnalyticCylRecord {
+            origin,
+            axis,
+            radius,
+            is_bore: !g.same_sense,
+            t_min,
+            t_max,
+            faces: g.faces,
+            inner_poly_r,
+        });
+    }
+    out
+}
+
+/// Opt-in coaxial analytic clearance between two meshes.
+///
+/// When both meshes carry matching parallel, axially overlapping [`AnalyticSurface::Cylinder`]
+/// bore/shaft records (`|axis_a · axis_b| >= 1 - 1e-5`, shaft axis within bore radius, and not
+/// radially shielded by another concentric cylinder on either part), computes the exact radial
+/// clearance `R_bore - R_shaft - axis_offset` independent of circumferential tessellation phase
+/// and marks the result as [`ClearanceSource::Analytic`]. Otherwise falls back to mesh
+/// [`clearance`] and marks the result as [`ClearanceSource::Mesh`].
+pub fn clearance_analytic(a: &PolyMesh, b: &PolyMesh) -> AnalyticClearanceReport {
+    let bba = a.aabb();
+    let bbb = b.aabb();
+    let aabb_gap = [
+        (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
+        (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
+        (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
+    ];
+
+    let cyls_a = extract_analytic_cylinders(a);
+    let cyls_b = extract_analytic_cylinders(b);
+
+    struct MatchCandidate {
+        bore_radius: f64,
+        shaft_radius: f64,
+        radius_diff: f64,
+        axis_offset: f64,
+        signed_gap: f64,
+        closest_a: Vec3,
+        closest_b: Vec3,
+        bore_on_a: bool,
+        bore_idx: usize,
+        shaft_idx: usize,
+    }
+
+    let is_shielded = |cyls: &[AnalyticCylRecord],
+                       skip_idx: usize,
+                       axis: Vec3,
+                       ref_origin: Vec3,
+                       t0: f64,
+                       t1: f64,
+                       r_lo: f64,
+                       r_hi: f64|
+     -> bool {
+        let eps = 1e-6 * r_hi.max(1.0);
+        for (idx, c) in cyls.iter().enumerate() {
+            if idx == skip_idx {
+                continue;
+            }
+            if c.axis.dot(axis).abs() < 1.0 - 1e-5 {
+                continue;
+            }
+            let overlap = c.t_max.min(t1) - c.t_min.max(t0);
+            if overlap <= 1e-9 {
+                continue;
+            }
+            let d = c.origin - ref_origin;
+            let off = (d - axis * d.dot(axis)).len();
+            if off < r_hi && c.radius > r_lo + eps && c.radius < r_hi - eps {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut best: Option<MatchCandidate> = None;
+    let mut consider = |bore_list: &[AnalyticCylRecord],
+                        shaft_list: &[AnalyticCylRecord],
+                        bore_on_a: bool| {
+        for (bi, bore) in bore_list.iter().enumerate() {
+            if !bore.is_bore {
+                continue;
+            }
+            for (si, shaft) in shaft_list.iter().enumerate() {
+                if shaft.is_bore {
+                    continue;
+                }
+                if bore.axis.dot(shaft.axis).abs() < 1.0 - 1e-5 {
+                    continue;
+                }
+                let u = bore.axis;
+                // Re-project shaft axial bounds onto bore's canonical axis `u` (handles opposite signs).
+                let sign = if bore.axis.dot(shaft.axis) >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let (st0, st1) = if sign > 0.0 {
+                    (shaft.t_min, shaft.t_max)
+                } else {
+                    (-shaft.t_max, -shaft.t_min)
+                };
+                let t0 = bore.t_min.max(st0);
+                let t1 = bore.t_max.min(st1);
+                if t1 - t0 <= 1e-9 {
+                    continue;
+                }
+                let delta = shaft.origin - bore.origin;
+                let perp = delta - u * delta.dot(u);
+                let axis_offset = perp.len();
+                if axis_offset >= bore.radius {
+                    continue;
+                }
+                let r_lo = bore.radius.min(shaft.radius);
+                let r_hi = bore.radius.max(shaft.radius);
+                if is_shielded(bore_list, bi, u, bore.origin, t0, t1, r_lo, r_hi)
+                    || is_shielded(shaft_list, si, u, bore.origin, t0, t1, r_lo, r_hi)
+                {
+                    continue;
+                }
+
+                let radius_diff = (bore.radius - shaft.radius).abs();
+                let signed_gap = bore.radius - shaft.radius - axis_offset;
+                let t_mid = 0.5 * (t0 + t1);
+                let c_bore = bore.origin + u * (t_mid - bore.origin.dot(u));
+                let c_shaft = shaft.origin + u * (t_mid - shaft.origin.dot(u));
+                let radial_dir = if axis_offset > 1e-12 {
+                    (c_shaft - c_bore).normalized()
+                } else {
+                    ortho_ref_dir(u, None)
+                };
+                let p_bore = c_bore + radial_dir * bore.radius;
+                let p_shaft = c_shaft + radial_dir * shaft.radius;
+                let (closest_a, closest_b) = if bore_on_a {
+                    (p_bore, p_shaft)
+                } else {
+                    (p_shaft, p_bore)
+                };
+
+                let cand = MatchCandidate {
+                    bore_radius: bore.radius,
+                    shaft_radius: shaft.radius,
+                    radius_diff,
+                    axis_offset,
+                    signed_gap,
+                    closest_a,
+                    closest_b,
+                    bore_on_a,
+                    bore_idx: bi,
+                    shaft_idx: si,
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => cand.signed_gap < prev.signed_gap,
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+    };
+
+    consider(&cyls_a, &cyls_b, true);
+    consider(&cyls_b, &cyls_a, false);
+
+    if let Some(m) = best {
+        let scale = m.bore_radius.max(m.shaft_radius).max(1e-12);
+        let contact_eps = 1e-12 * scale;
+        let (mut intersecting, mut flush_contact, mut min_distance) =
+            if m.signed_gap < -contact_eps {
+                (true, false, 0.0)
+            } else if m.signed_gap <= contact_eps {
+                (false, true, 0.0)
+            } else {
+                (false, false, m.signed_gap)
+            };
+        let mut closest_a = m.closest_a.to_array();
+        let mut closest_b = m.closest_b.to_array();
+
+        // When the radial bore/shaft fit itself is not intersecting, verify whole-part clearance
+        // against non-bore geometry (e.g. a blind bore floor or mating collar) so axial penetration
+        // or bottom contact is never masked as CLEAR (#875). To avoid false chordal interference
+        // from coarse polygon bores (#813), shrink only the matched shaft cylinder's vertices
+        // radially inside the bore's polygon apothem while keeping all axial coordinates exact.
+        if !intersecting {
+            let (bore_mesh, shaft_mesh, bore_rec, shaft_rec) = if m.bore_on_a {
+                (a, b, &cyls_a[m.bore_idx], &cyls_b[m.shaft_idx])
+            } else {
+                (b, a, &cyls_b[m.bore_idx], &cyls_a[m.shaft_idx])
+            };
+            let chord_clearance = bore_rec.inner_poly_r - m.axis_offset;
+            let safe_r = (chord_clearance - 2.0 * m.signed_gap.max(0.0))
+                .min(chord_clearance * 0.99);
+            let need_shrink = m.shaft_radius > safe_r && chord_clearance > 1e-6 * scale;
+            let shrunk_shaft: Option<PolyMesh> = if need_shrink {
+                let target_r = safe_r.max(0.5 * chord_clearance).max(1e-6 * scale);
+                let factor = (target_r / m.shaft_radius).clamp(0.01, 0.999);
+                let mut sm = shaft_mesh.clone();
+                let u = shaft_rec.axis;
+                let orig = shaft_rec.origin;
+                let r_tol = m.shaft_radius + 1e-4 * scale;
+                for p in &mut sm.verts {
+                    let d = *p - orig;
+                    let axial = u * d.dot(u);
+                    let radial = d - axial;
+                    let rl = radial.len();
+                    if rl > 1e-12 && rl <= r_tol {
+                        *p = orig + axial + radial * factor;
+                    }
+                }
+                Some(sm)
+            } else {
+                None
+            };
+            let shaft_check = shrunk_shaft.as_ref().unwrap_or(shaft_mesh);
+            let whole = if m.bore_on_a {
+                clearance(bore_mesh, shaft_check)
+            } else {
+                clearance(shaft_check, bore_mesh)
+            };
+            if whole.intersecting {
+                intersecting = true;
+                flush_contact = false;
+                min_distance = 0.0;
+                closest_a = whole.closest_a;
+                closest_b = whole.closest_b;
+            } else if whole.flush_contact {
+                flush_contact = true;
+                min_distance = 0.0;
+                closest_a = whole.closest_a;
+                closest_b = whole.closest_b;
+            } else if whole.min_distance < min_distance {
+                // Exclude distance solely between the matched bore and shaft cylindrical walls
+                // when `shrunk_shaft` wasn't needed (those already use the exact analytic gap).
+                let non_cyl_dist = non_coaxial_min_dist(
+                    bore_mesh,
+                    &bore_rec.faces,
+                    shaft_check,
+                    &shaft_rec.faces,
+                );
+                if let Some((d, pb, ps)) = non_cyl_dist {
+                    if d < min_distance {
+                        min_distance = d;
+                        if m.bore_on_a {
+                            closest_a = pb.to_array();
+                            closest_b = ps.to_array();
+                        } else {
+                            closest_a = ps.to_array();
+                            closest_b = pb.to_array();
+                        }
+                    }
+                }
+            }
+        }
+
+        return AnalyticClearanceReport {
+            source: ClearanceSource::Analytic,
+            min_distance,
+            intersecting,
+            flush_contact,
+            radius_diff: Some(m.radius_diff),
+            axis_offset: Some(m.axis_offset),
+            bore_radius: Some(m.bore_radius),
+            shaft_radius: Some(m.shaft_radius),
+            closest_a,
+            closest_b,
+            aabb_gap,
+        };
+    }
+
+    let mesh_rep = clearance(a, b);
+    AnalyticClearanceReport {
+        source: ClearanceSource::Mesh,
+        min_distance: mesh_rep.min_distance,
+        intersecting: mesh_rep.intersecting,
+        flush_contact: mesh_rep.flush_contact,
+        radius_diff: None,
+        axis_offset: None,
+        bore_radius: None,
+        shaft_radius: None,
+        closest_a: mesh_rep.closest_a,
+        closest_b: mesh_rep.closest_b,
+        aabb_gap: mesh_rep.aabb_gap,
+    }
+}
+
+/// Minimum surface distance between `bore_mesh` and `shaft_mesh` excluding pairs where
+/// a triangle on `bore_faces` meets a triangle on `shaft_faces` (whose radial gap is already
+/// evaluated analytically).
+fn non_coaxial_min_dist(
+    bore_mesh: &PolyMesh,
+    bore_faces: &[usize],
+    shaft_mesh: &PolyMesh,
+    shaft_faces: &[usize],
+) -> Option<(f64, Vec3, Vec3)> {
+    let mut is_bore_f = vec![false; bore_mesh.faces.len()];
+    for &fi in bore_faces {
+        if fi < is_bore_f.len() {
+            is_bore_f[fi] = true;
+        }
+    }
+    let mut is_shaft_f = vec![false; shaft_mesh.faces.len()];
+    for &fi in shaft_faces {
+        if fi < is_shaft_f.len() {
+            is_shaft_f[fi] = true;
+        }
+    }
+    let collect_tagged = |m: &PolyMesh, mask: &[bool]| -> Vec<(FastTri, bool)> {
+        let mut out = Vec::with_capacity(m.faces.len() * 2);
+        for (fi, &tagged) in mask.iter().enumerate() {
+            for [i0, i1, i2] in m.triangulate_face(fi) {
+                let v0 = m.verts[i0];
+                let v1 = m.verts[i1];
+                let v2 = m.verts[i2];
+                out.push((
+                    FastTri {
+                        v: [v0, v1, v2],
+                        aabb: Aabb {
+                            min: v0.min(v1).min(v2),
+                            max: v0.max(v1).max(v2),
+                        },
+                    },
+                    tagged,
+                ));
+            }
+        }
+        out
+    };
+    let ta = collect_tagged(bore_mesh, &is_bore_f);
+    let tb = collect_tagged(shaft_mesh, &is_shaft_f);
+    let mut best_d2 = f64::INFINITY;
+    let mut best_pa = Vec3::ZERO;
+    let mut best_pb = Vec3::ZERO;
+    for (fa, a_cyl) in &ta {
+        for (fb, b_cyl) in &tb {
+            if *a_cyl && *b_cyl {
+                continue;
+            }
+            if aabb_dist_sq(&fa.aabb, &fb.aabb) >= best_d2 {
+                continue;
+            }
+            let (d2, pa, pb) = tri_tri_closest_bounded(&fa.v, &fa.aabb, &fb.v, &fb.aabb, best_d2);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_pa = pa;
+                best_pb = pb;
+            }
+        }
+    }
+    best_d2.is_finite().then_some((best_d2.sqrt(), best_pa, best_pb))
 }
 
 /// Pairwise assembly contact classification for Layer A deterministic critique.
@@ -1357,6 +1864,211 @@ pub fn place_on_mesh(mesh: &mut PolyMesh, base: &PolyMesh, gap: f64) {
     if bb_base.is_valid() && bb_m.is_valid() {
         mesh.translate(Vec3::new(0.0, 0.0, (bb_base.max.z + gap) - bb_m.min.z));
     }
+}
+
+/// Result of a stateless revolute (`swing_clearance`) or prismatic (`slide_clearance`) sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweepClearanceReport {
+    /// Minimum surface clearance across all sampled poses (`< 0.0` indicates volumetric collision).
+    pub min_clearance: f64,
+    /// `true` if any sampled pose volumetrically penetrated the obstacle.
+    pub colliding: bool,
+    /// Angle (degrees) for `swing_clearance` or travel distance for `slide_clearance` at worst pose.
+    pub worst_param: f64,
+    /// Representative closest/hit point on the moving part at the worst pose.
+    pub hit_point: [f64; 3],
+    /// Total number of poses evaluated (including endpoints and tolerance extremes).
+    pub samples_tested: usize,
+}
+
+impl SweepClearanceReport {
+    /// Compact 1-line summary for observation logs.
+    #[must_use]
+    pub fn summary(&self, kind: &str, moving: &str, obstacle: &str, unit: &str) -> String {
+        if self.colliding {
+            format!(
+                "{kind}({moving}, {obstacle}): COLLIDING at {:.2}{unit} hit=[{:.3},{:.3},{:.3}] (samples={})",
+                self.worst_param,
+                self.hit_point[0],
+                self.hit_point[1],
+                self.hit_point[2],
+                self.samples_tested,
+            )
+        } else {
+            format!(
+                "{kind}({moving}, {obstacle}): CLEAR min_dist={:.4} at {:.2}{unit} (samples={})",
+                self.min_clearance, self.worst_param, self.samples_tested,
+            )
+        }
+    }
+}
+
+fn rotate_pt_about_axis(p: Vec3, origin: Vec3, axis_unit: Vec3, rad: f64) -> Vec3 {
+    let v = p - origin;
+    let (s, c) = rad.sin_cos();
+    let k_dot_v = axis_unit.dot(v);
+    let k_cross_v = axis_unit.cross(v);
+    origin + v * c + k_cross_v * s + axis_unit * (k_dot_v * (1.0 - c))
+}
+
+fn build_sweep_samples(max_val: f64, steps: usize, tol: f64) -> Vec<f64> {
+    let n = steps.clamp(2, 256);
+    let mut vals = Vec::with_capacity(n + 3);
+    for i in 0..=n {
+        vals.push(max_val * (i as f64) / (n as f64));
+    }
+    if tol.is_finite() && tol > 0.0 {
+        let sign = if max_val >= 0.0 { 1.0 } else { -1.0 };
+        vals.push(-sign * tol);
+        vals.push(max_val + sign * tol);
+    }
+    vals
+}
+
+/// Stateless revolute articulation clearance sweep around `(origin, axis)` from `0` to `deg`
+/// (always testing exact endpoints and optional `tol_deg` overtravel extremes).
+///
+/// # Errors
+/// Returns an error if `axis` is zero-length or parameters are non-finite.
+pub fn swing_clearance(
+    moving: &PolyMesh,
+    obstacle: &PolyMesh,
+    origin: Vec3,
+    axis: Vec3,
+    deg: f64,
+    steps: usize,
+    tol_deg: f64,
+) -> Result<SweepClearanceReport, String> {
+    if !deg.is_finite() || !tol_deg.is_finite() || tol_deg < 0.0 {
+        return Err("swing_clear: deg must be finite and tol >= 0".into());
+    }
+    if axis.len_sq() <= 1e-18 || !axis.x.is_finite() || !axis.y.is_finite() || !axis.z.is_finite() {
+        return Err("swing_clear: axis must be a non-zero finite vector".into());
+    }
+    let ax = axis.normalized();
+    let samples = build_sweep_samples(deg, steps, tol_deg);
+
+    let mut best_clear = f64::INFINITY;
+    let mut colliding = false;
+    let mut worst_param = 0.0;
+    let mut hit_point = [0.0f64; 3];
+    let mut posed = moving.clone();
+
+    for &ang in &samples {
+        let rad = ang.to_radians();
+        for (dst, &src) in posed.verts.iter_mut().zip(&moving.verts) {
+            *dst = rotate_pt_about_axis(src, origin, ax, rad);
+        }
+        let rep = clearance(&posed, obstacle);
+        if rep.intersecting {
+            return Ok(SweepClearanceReport {
+                min_clearance: -1e-6,
+                colliding: true,
+                worst_param: ang,
+                hit_point: rep.closest_a,
+                samples_tested: samples.len(),
+            });
+        }
+        let dist = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if dist < best_clear {
+            best_clear = dist;
+            worst_param = ang;
+            hit_point = rep.closest_a;
+            colliding = false;
+        }
+    }
+
+    Ok(SweepClearanceReport {
+        min_clearance: if best_clear.is_finite() { best_clear } else { 0.0 },
+        colliding,
+        worst_param,
+        hit_point,
+        samples_tested: samples.len(),
+    })
+}
+
+/// Stateless prismatic articulation clearance sweep translating `moving` along `dir` from `0` to
+/// `dist` (always testing exact endpoints and optional `tol_dist` overtravel extremes).
+///
+/// # Errors
+/// Returns an error if `dir` is zero-length or parameters are non-finite.
+pub fn slide_clearance(
+    moving: &PolyMesh,
+    obstacle: &PolyMesh,
+    dir: Vec3,
+    dist: f64,
+    steps: usize,
+    tol_dist: f64,
+) -> Result<SweepClearanceReport, String> {
+    if !dist.is_finite() || !tol_dist.is_finite() || tol_dist < 0.0 {
+        return Err("slide_clear: dist must be finite and tol >= 0".into());
+    }
+    if dir.len_sq() <= 1e-18 || !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+        return Err("slide_clear: dir must be a non-zero finite vector".into());
+    }
+    let d_unit = dir.normalized();
+    let samples = build_sweep_samples(dist, steps, tol_dist);
+
+    let mut best_clear = f64::INFINITY;
+    let mut worst_param = 0.0;
+    let mut hit_point = [0.0f64; 3];
+    let mut posed = moving.clone();
+
+    for &t in &samples {
+        let delta = d_unit * t;
+        for (dst, &src) in posed.verts.iter_mut().zip(&moving.verts) {
+            *dst = src + delta;
+        }
+        let rep = clearance(&posed, obstacle);
+        if rep.intersecting {
+            return Ok(SweepClearanceReport {
+                min_clearance: -1e-6,
+                colliding: true,
+                worst_param: t,
+                hit_point: rep.closest_a,
+                samples_tested: samples.len(),
+            });
+        }
+        let d = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if d < best_clear {
+            best_clear = d;
+            worst_param = t;
+            hit_point = rep.closest_a;
+        }
+    }
+
+    Ok(SweepClearanceReport {
+        min_clearance: if best_clear.is_finite() { best_clear } else { 0.0 },
+        colliding: false,
+        worst_param,
+        hit_point,
+        samples_tested: samples.len(),
+    })
+}
+
+/// Check whether a list of named assembly parts forms a single connected contact graph
+/// (treating `FlushContact` and `Intersecting` part pairs as connected). Returns `(is_connected, component_count)`.
+#[must_use]
+pub fn is_assembly_connected(parts: &[(&str, &PolyMesh)], tol: Option<f64>) -> (bool, usize) {
+    let n = parts.len();
+    if n <= 1 {
+        return (true, n);
+    }
+    let mut parents: Vec<u32> = (0..n as u32).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (kind, _) = classify_contact(parts[i].1, parts[j].1, 1e-3, tol);
+            if matches!(kind, ContactKind::FlushContact | ContactKind::Intersecting) {
+                crate::invariants::dsu_union(&mut parents, i as u32, j as u32);
+            }
+        }
+    }
+    let mut roots: Vec<u32> = (0..n as u32)
+        .map(|i| crate::invariants::dsu_find(&mut parents, i))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    (roots.len() == 1, roots.len())
 }
 
 #[cfg(test)]

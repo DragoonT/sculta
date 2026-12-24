@@ -1,23 +1,21 @@
-# `sculta-retopo`: Curvature-Aligned Quad Retopology Feasibility Note
+# Curvature-Aligned & Simple-Quad Retopology (`hullyeah` Integration)
 
-- **Status:** Feasibility Note / Deferred
-- **Target:** Opt-in workspace crate (`crates/sculta-retopo`, excluded from `default-members`)
-- **Core Impact:** `0 bytes` on core `sculta` / `sculta.wasm`, `0 tokens` on core `sculta-mcp`
-- **Design Review:** Required before implementation (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
-
----
-
-## 1. What Exists in Core Today
-
-- **Voxel Quad Remesh (`remesh(voxel_size=...)`, `remesh.rs`):** Pure-Rust Surface Nets voxel remesher emitting watertight, manifold **all-quad** meshes (`WT=ok NM=0`) in ~2–15 ms with Taubin smoothing and surface-normal volume calibration. Equivalent to Blender's Voxel Remesh — great for healing dirty imports, fusing overlapping solids, or establishing uniform quad density.
-- **Catmull-Clark Quad Subdivision (`subsurf`)** with crease weights + watertight **Link-Condition QEM Decimation (`decimate`)**.
-- **Not Supported Yet:** Curvature-aligned / edge-flow retopology (Blender's QuadriFlow, Instant Meshes, Exoside Quad Remesher) for organic deformation loops.
+- **Status:** Implemented across the `Sculta ↔ Hullyeah` pipeline
+- **Engine Home:** [`Hullyeah`](https://github.com/wrong-nebula/hullyeah) (`quadrify(retopo=true, all_quads=true, quads=, size=)` + loop-simplicity contracts `assert sl >= ...`)
+- **Core Impact on Sculta:** `0` new crates, `0` MCP schema tokens; lossless glTF 2.0 `extras` handshake (`sculta_surfaces` + `quad_tris`) and analytic/structured `unwrap()` in `sculta-core`
 
 ---
 
-## 2. Feasibility of a Pure-Rust Field-Aligned Quad Remesher
+## 1. Division of Responsibility Across Engines
 
-- **Preferred algorithm:** **Instant Meshes** (Jakob et al. 2015 — local Gauss-Seidel relaxation of an extrinsic 4-RoSy orientation field + 4-way position field) fits Sculta's zero-heavy-deps pure-Rust architecture far better than QuadriFlow's global min-cost network-flow integer optimization.
-- **Estimated size:** ~1,500–2,500 LOC working (~2.5k–3.5k LOC hardened for strict `WT=ok NM=0`), ~40–90 KB compiled.
-- **Primary engineering risk:** 70%+ of complexity sits in quad extraction (singularities, T-junctions, non-manifold pinches, and sharp-crease preservation).
-- **Recommendation:** Keep out of `sculta-core`; if demand for scan/sculpt edge-flow cleanup grows, build and test it as an **opt-in workspace crate (`crates/sculta-retopo`)** without risking core watertightness or binary size.
+1. **Inside `sculta-core`:**
+   - **Voxel Quad Remesh (`remesh(voxel_size=...)`, `remesh.rs`):** Pure-Rust Surface Nets voxel remesher emitting watertight, manifold **all-quad** meshes (`WT=ok NM=0`) in ~2–15 ms. Ideal for healing dirty imports, fusing overlapping solids, or establishing uniform grid density inside single-engine `Sculta-Pipe` scripts.
+   - **Catmull-Clark Quad Subdivision (`subsurf`)** with crease weights + watertight **Link-Condition QEM Decimation (`decimate`)**.
+   - **Analytic & Structured Quad-Grid UV Unwrapping (`unwrap()`, `uv.rs`):** Zero-distortion planar CAD projection, seamless `360°` & `180°` half-shell isometric cylinder/cone unrolling, single-sector polar paper-cone unrolling, 6-chart Cube-Sphere spherical unwrapping, 4-quadrant arc-length torus unwrapping, and structured `R × C` arc-length `(u, v)` unwrapping for open/periodic `loft`, `sweep`, and `sheet` quad grids (with LSCM fallback).
+   - **Analytic Revolve & Sweep Surface Lifting (`primitives.rs`, `curves.rs`):** `make_revolve` lifts circular profile arcs on the Z axis to `AnalyticSurface::Sphere`, off-axis circular arcs (`r_c > r_arc`) to `AnalyticSurface::Torus`, and coalesces collinear `Plane`/`Cylinder`/`Cone` runs; `make_loft_ext`, `make_sweep`, and `make_sweep_advanced` tag planar end-caps and sharp prism walls with `AnalyticSurface::Plane`.
+   - **Lossless `.glb` B-Rep & Quad Handshake (`export.rs` / `import.rs`):** `.glb` exports embed compact Khronos-compliant `mesh.extras.sculta_surfaces` (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus` in mesh-local meters) and `primitive.extras.quad_tris` / `sculta_tri_surfaces` RLE runs. Standard glTF 2.0 viewers ignore `extras`, while `hullyeah` and `sculta` (`load` / `load_scene`) preserve exact analytic quadrics and 4-vertex quad faces across `.glb` round-trips.
+
+2. **Inside `hullyeah` (`quadrify`):**
+   - **SQuadGen-Inspired Loop Simplicity Telemetry:** Exact area-weighted face-loop ($S_{fl}$), edge-loop ($S_{el}$), and overall loop simplicity ($S_l = \min(S_{fl}, S_{el})$), base-complex chart count ($N_c$), irregular vertex count ($N_I$), and Scaled Jacobian (`assert sl >= 0.75`).
+   - **Loop-Growing & Recursive Loop-Shifting Quad Recovery (`quadrify(retopo=false)`):** Recovers clean, non-spiraling quad loops from triangulated CAD/Objaverse meshes in milliseconds without external solvers.
+   - **Analytic + Motorcycle-Graph 4-RoSy Chart Retopology (`quadrify(retopo=true, all_quads=true, quads=, size=)`):** Uses `sculta_surfaces` (or full `{Plane, Cylinder, Sphere, Cone, Torus}` quadric + $C^1$ tangent-fillet auto-detection on raw `.stl` meshes, authored `(u, v)` sweep mantle preservation + O-grid cap paving, and 4-RoSy motorcycle-graph patch paving on organic/scan meshes) with explicit `quads=` / `size=` density control, punctured Cube-Sphere UV chart welding (`<= 8` charts on punctured spheres) + 6-axis hemisphere organic UV coalescing, Winslow fairing, and exact `AnalyticSurface` / `TriBvh` projection to emit `100%` all-quad manifold meshes across multi-part PBR assemblies in `.obj`, `.ply`, `.usda`, `.usdz`, and `.glb` (`extras.quad_tris`).

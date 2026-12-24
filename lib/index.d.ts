@@ -159,14 +159,16 @@ export interface EvalOptions extends SessionEvalOptions {
 }
 
 export interface ExportOptions extends EvalOptions {
-  /** Named part to export (defaults to the last assigned part). */
+  /** Named part to export (defaults to the last assigned part). Cannot be combined with scene: true. */
   part?: string;
-  /** Combine/export all named scene parts instead of only the last part (`.glb`, `.png`, `.svg`). */
+  /** Export all named scene parts. Omit `part` when this is true. */
   scene?: boolean;
   /** Render resolution in pixels for PNG exports (default `512`). */
   size?: number;
   /** Camera view for PNG renders (`quad|front|back|right|left|top|iso`, default `"quad"`). */
   view?: ScultaRenderView | string;
+  /** Diagnostic render mode for PNG renders (`shaded|section|wire|scale`, default `"shaded"`). */
+  mode?: "shaded" | "section" | "wire" | "scale" | string;
 }
 
 export interface EngineSpecOptions {
@@ -199,7 +201,7 @@ export class ScultaSession {
   /** Return revision & render/export staleness status. */
   syncStatus(): ScultaSyncStatus;
   /** Run deterministic Layer A geometric craftsmanship lint & assembly contact graph. */
-  lint(opts?: { includeRawBox?: boolean }): ScultaLintReport;
+  lint(opts?: { includeRawBox?: boolean; profile?: "general" | "mechanical" | "print" }): ScultaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png` bytes. */
@@ -219,6 +221,8 @@ export class ScultaSession {
     transparent?: boolean;
     /** Draw view names and quad dividers. Defaults to true. */
     labels?: boolean;
+    /** Diagnostic render mode (`shaded|section|wire|scale`). Defaults to `"shaded"`. */
+    mode?: "shaded" | "section" | "wire" | "scale" | string;
   }): Uint8Array;
   /** Record that the current scene revision has been visually rendered (e.g. after writing a PNG). */
   markRendered(): void;

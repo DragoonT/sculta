@@ -4,6 +4,7 @@ version = "0.4.2"
 edition = "2021"
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
+repository.workspace = true
 description = "Opt-in 3D printing DFM audit, orientation, heatmap, and slicer-ready .3mf/.step addon for Sculta"
 
 [[bin]]

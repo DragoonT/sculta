@@ -458,9 +458,10 @@ fn test_glb_unconditional_welding_per_prim_compaction_and_u16_indices() {
         5123
     );
 
-    // Round-trip import succeeds with u16 indices
+    // Round-trip import succeeds with u16 indices and reconstructs 4-gon quads via `quad_tris`
     let rt = read_glb_bytes(&glb).expect("round-trip u16 glb");
-    assert_eq!(rt.faces.len(), arc_a.triangulated().faces.len());
+    assert!(rt.faces.iter().any(|f| f.verts.len() == 4));
+    assert_eq!(rt.triangulated().faces.len(), arc_a.triangulated().faces.len());
 }
 
 #[test]
@@ -668,7 +669,13 @@ fn test_glb_omits_unused_texcoord0_and_welds_smooth_vertices_without_45deg_split
             "{label}: UV-less GLB should weld strictly on (POSITION, NORMAL) ({pos_cnt} != {expected_verts})"
         );
         let rt = read_glb_bytes(&glb).expect("round-trip untextured glb");
-        assert_eq!(rt.faces.len(), mesh.triangulated().faces.len());
+        let expected_glb_faces: usize = mesh
+            .faces
+            .iter()
+            .map(|f| if f.verts.len() <= 4 { 1 } else { f.verts.len() - 2 })
+            .sum();
+        assert_eq!(rt.faces.len(), expected_glb_faces);
+        assert_eq!(rt.triangulated().faces.len(), mesh.triangulated().faces.len());
     }
 
     // 2. Scene GLB export also omits TEXCOORD_0 when untextured and preserves it when unwrapped
@@ -1335,4 +1342,208 @@ fn summary_reports_non_finite_vertices() {
     mesh.verts[0].x = f64::NAN;
     let line = sculta_core::MeshInvariants::compute(&mesh).summary_line("box");
     assert!(line.contains("WT=BAD") && line.contains(" NaN=1 "), "{line}");
+}
+
+#[test]
+fn test_uv_unwrap_analytic_developable_cyl_cone_crosspipe_sphere_and_torus() {
+    use sculta_core::boolean::{boolean_op, BoolOp};
+    use sculta_core::primitives::{make_cone, make_icosphere, make_torus};
+
+    // 1. 360° Cylinder (`segs = 32 >= 16`) -> 3 charts (1 isometric band + 2 caps), ~1.000 stretch
+    let mut cyl = make_cylinder(1.0, 2.5, 32, 1);
+    let st_cyl = unwrap_lscm(&mut cyl, 45.0, 0.01).expect("unwrap cylinder");
+    assert_eq!(st_cyl.inverted_tris, 0);
+    assert_eq!(
+        st_cyl.charts, 3,
+        "expected 3 charts (1 360° band + 2 caps) on cylinder, got {}",
+        st_cyl.charts
+    );
+    assert!(
+        st_cyl.mean_stretch <= 1.005,
+        "expected near-zero isometric stretch on cylinder, got {:.4}",
+        st_cyl.mean_stretch
+    );
+
+    // 2. Pointed Cone (`r_top = 0`, `segs = 32`) -> 2 charts (1 single-sector polar mantle + 1 base disc)
+    let mut cone = make_cone(1.2, 0.0, 2.4, 32, 2);
+    let st_cone = unwrap_lscm(&mut cone, 45.0, 0.01).expect("unwrap pointed cone");
+    assert_eq!(st_cone.inverted_tris, 0);
+    assert_eq!(
+        st_cone.charts, 2,
+        "expected 2 charts (1 polar paper-cone sector + 1 base cap) on pointed cone, got {}",
+        st_cone.charts
+    );
+    assert!(
+        st_cone.mean_stretch <= 1.01,
+        "expected near-zero isometric stretch on pointed cone, got {:.4}",
+        st_cone.mean_stretch
+    );
+
+    // 3. Steinmetz Cross-Drilled Pipe (`cyl | cut(transverse cyl)`) -> <= 6 developable half-shell + cap charts!
+    let host = make_cylinder(1.0, 4.0, 32, 3);
+    let mut bore = make_cylinder(0.45, 3.0, 24, 4);
+    bore.rotate_deg(90.0, 0.0, 0.0);
+    let mut cross_pipe =
+        boolean_op(&host, &bore, BoolOp::Difference, None, 5).expect("cross_pipe diff");
+    let st_cp = unwrap_lscm(&mut cross_pipe, 45.0, 0.01).expect("unwrap cross_pipe");
+    assert_eq!(st_cp.inverted_tris, 0);
+    assert!(
+        st_cp.charts <= 8,
+        "expected <= 8 developable charts on cross-drilled pipe, got {}",
+        st_cp.charts
+    );
+    assert!(
+        st_cp.mean_stretch <= 1.015,
+        "expected isometric developable stretch on cross-drilled pipe, got {:.4}",
+        st_cp.mean_stretch
+    );
+
+    // 4. Analytic Icosphere (`subdiv = 2`) -> 6 Cube-Sphere charts
+    let mut sph = make_icosphere(1.5, 2, 6);
+    let st_sph = unwrap_lscm(&mut sph, 45.0, 0.01).expect("unwrap icosphere");
+    assert_eq!(st_sph.inverted_tris, 0);
+    assert_eq!(
+        st_sph.charts, 6,
+        "expected 6 Cube-Sphere UV charts on analytic icosphere, got {}",
+        st_sph.charts
+    );
+
+    // 5. Analytic Torus (`segs = 32 x 20`) -> 4 quadrant strip charts
+    let mut tor = make_torus(2.0, 0.55, 32, 20, 7);
+    let st_tor = unwrap_lscm(&mut tor, 45.0, 0.01).expect("unwrap torus");
+    assert_eq!(st_tor.inverted_tris, 0);
+    assert_eq!(
+        st_tor.charts, 4,
+        "expected 4 quadrant UV charts on analytic torus, got {}",
+        st_tor.charts
+    );
+
+    // 6. Revolved Spherical Dome + Toroidal Fillet + Cylindrical Stem + Planar Base:
+    //    verifies `make_revolve` lifts circular-arc runs to `Sphere` & `Torus` and coalesces collinear segments!
+    use sculta_core::analytic::AnalyticSurface;
+    use sculta_core::curves::eval_bezier_3d;
+    use sculta_core::primitives::{make_loft, make_revolve, make_sheet, make_sweep};
+
+    let mut rev_pts: Vec<(f64, f64)> = vec![
+        (0.0, 0.0),
+        (0.5, 0.0),
+        (1.0, 0.0), // 2 collinear base plane segments -> 1 Plane
+        (1.0, 0.6),
+        (1.0, 1.2), // 2 collinear vertical segments -> 1 Cylinder
+    ];
+    // Quarter-circle toroidal fillet centered at `(rc = 1.4, zc = 1.2)` with `r_arc = 0.4` (`rc > r_arc`)
+    for k in 1..=6 {
+        let a = std::f64::consts::PI - (std::f64::consts::FRAC_PI_2 * (k as f64) / 6.0);
+        rev_pts.push((1.4 + 0.4 * a.cos(), 1.2 + 0.4 * a.sin()));
+    }
+    // Spherical dome cap centered on Z axis `(rc = 0.0, zc = 1.6)` with `R = 1.4`
+    for k in 1..=8 {
+        let a = std::f64::consts::FRAC_PI_2 * (k as f64) / 8.0;
+        rev_pts.push((1.4 * a.cos(), 1.6 + 1.4 * a.sin()));
+    }
+    let mut goblet = make_revolve(&rev_pts, 28, 8).expect("revolve dome+fillet");
+    assert!(
+        goblet
+            .surfaces
+            .iter()
+            .any(|s| matches!(s, AnalyticSurface::Sphere { .. })),
+        "make_revolve must lift Z-axis circular-arc profile runs to AnalyticSurface::Sphere"
+    );
+    assert!(
+        goblet
+            .surfaces
+            .iter()
+            .any(|s| matches!(s, AnalyticSurface::Torus { .. })),
+        "make_revolve must lift off-axis circular-arc fillet runs to AnalyticSurface::Torus"
+    );
+    assert_eq!(
+        goblet.surfaces.len(),
+        4,
+        "expected exact 4 coalesced B-Rep surfaces (Plane + Cylinder + Torus + Sphere), got {:?}",
+        goblet.surfaces
+    );
+    let st_gob = unwrap_lscm(&mut goblet, 45.0, 0.01).expect("unwrap revolved dome+fillet");
+    assert_eq!(st_gob.inverted_tris, 0);
+
+    // 7. Curved 3D Bezier Sweep (`16`-gon smooth profile) -> 2 planar end-cap surfaces +
+    //    `3` charts on proportioned tubes (`<= 4` when Pass-2 bisects >2.4:1 elongated ribbons for 2x atlas fill)!
+    let path = eval_bezier_3d(
+        &[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.2, 0.8, 0.5),
+            Vec3::new(2.4, -0.6, 1.4),
+            Vec3::new(3.6, 0.2, 2.0),
+        ],
+        18,
+    )
+    .expect("bezier path");
+    let prof16: Vec<(f64, f64)> = (0..16)
+        .map(|k| {
+            let a = std::f64::consts::TAU * (k as f64) / 16.0;
+            (0.48 * a.cos(), 0.36 * a.sin())
+        })
+        .collect();
+    let mut swept = make_sweep(&prof16, &path, false, 9).expect("make_sweep");
+    assert_eq!(
+        swept.surfaces.len(),
+        2,
+        "curved smooth sweep must tag exact 2 planar end-caps without fragmenting the smooth quad mantle"
+    );
+    let st_sw = unwrap_lscm(&mut swept, 45.0, 0.01).expect("unwrap curved sweep");
+    assert_eq!(st_sw.inverted_tris, 0);
+    assert_eq!(
+        st_sw.charts, 3,
+        "expected 3 UV charts (1 structured R x C sweep mantle + 2 end-caps), got {}",
+        st_sw.charts
+    );
+
+    // 8. Smooth Multi-Section Loft -> 2 planar end-caps + 3 UV charts (`1` structured mantle + `2` caps)
+    let mut sections = Vec::new();
+    for s in 0..6 {
+        let u = (s as f64) / 5.0;
+        let z = 2.5 * u;
+        let rx = 0.8 - 0.25 * u;
+        let ry = 0.55 + 0.2 * (u * std::f64::consts::PI).sin();
+        let ring: Vec<(f64, f64)> = (0..16)
+            .map(|k| {
+                let a = std::f64::consts::TAU * (k as f64) / 16.0;
+                (rx * a.cos(), ry * a.sin())
+            })
+            .collect();
+        sections.push((z, ring));
+    }
+    let mut lofted = make_loft(&sections, 16, 10).expect("make_loft");
+    assert_eq!(lofted.surfaces.len(), 2);
+    let st_lf = unwrap_lscm(&mut lofted, 45.0, 0.01).expect("unwrap loft");
+    assert_eq!(st_lf.inverted_tris, 0);
+    assert_eq!(
+        st_lf.charts, 3,
+        "expected 3 UV charts (1 structured R x C loft mantle + 2 end-caps), got {}",
+        st_lf.charts
+    );
+
+    // 9. Thickened Open Curved Parametric Sheet (`8 x 10` grid) -> 0 UV inversions, <= 6 charts (top + bottom + 4 rims)
+    let grid_pts: Vec<Vec<Vec3>> = (0..8)
+        .map(|r| {
+            let v = (r as f64) / 7.0;
+            (0..10)
+                .map(|c| {
+                    let u = (c as f64) / 9.0;
+                    Vec3::new(
+                        3.0 * (u - 0.5),
+                        2.2 * (v - 0.5),
+                        0.45 * (u * std::f64::consts::PI).sin() * (v * std::f64::consts::PI).sin(),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let mut canopy = make_sheet(&grid_pts, 0.08, false, 11).expect("make_sheet");
+    let st_sh = unwrap_lscm(&mut canopy, 45.0, 0.01).expect("unwrap sheet");
+    assert_eq!(st_sh.inverted_tris, 0);
+    assert!(
+        st_sh.charts <= 6,
+        "expected <= 6 structured UV charts (top + bottom + 4 rims) on curved sheet, got {}",
+        st_sh.charts
+    );
 }

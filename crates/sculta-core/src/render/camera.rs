@@ -117,51 +117,83 @@ impl Frame {
         out.smooth_angle_deg = mesh.smooth_angle_deg;
         out.weighted_normals = mesh.weighted_normals;
         out.verts = mesh.verts.clone();
+        let has_spans = !mesh.smooth_spans().is_empty();
+        let mut clipped_spans: Vec<crate::mesh::SmoothSpan> = Vec::new();
         let mut intersections = HashMap::new();
         for (i, face) in mesh.faces.iter().enumerate() {
+            let faces_before = out.faces.len();
             if face
                 .verts
                 .iter()
                 .all(|&v| self.distance(mesh.verts[v]) >= self.near)
             {
                 out.faces.push(face.clone());
-                continue;
-            }
-            // Intersections share positions, but each face owns its corner colours.
-            let has_colors = face.colors.len() == face.verts.len();
-            for tri in mesh.triangulate_face_corners(i) {
-                let mut colors = Vec::new();
-                let mut clipped = smallvec::SmallVec::<[usize; 4]>::new();
-                for (u, v) in tri.into_iter().zip([tri[1], tri[2], tri[0]]) {
-                    let (a, b) = (face.verts[u], face.verts[v]);
-                    let (p, q) = (mesh.verts[a], mesh.verts[b]);
-                    let (da, db) = (self.distance(p), self.distance(q));
-                    if da >= self.near {
-                        clipped.push(a);
-                        if has_colors {
-                            colors.push(face.colors[u]);
+            } else {
+                // Intersections share positions, but each face owns its corner colours.
+                let has_colors = face.colors.len() == face.verts.len();
+                for tri in mesh.triangulate_face_corners(i) {
+                    let mut colors = Vec::new();
+                    let mut clipped = smallvec::SmallVec::<[usize; 4]>::new();
+                    for (u, v) in tri.into_iter().zip([tri[1], tri[2], tri[0]]) {
+                        let (a, b) = (face.verts[u], face.verts[v]);
+                        let (p, q) = (mesh.verts[a], mesh.verts[b]);
+                        let (da, db) = (self.distance(p), self.distance(q));
+                        if da >= self.near {
+                            clipped.push(a);
+                            if has_colors {
+                                colors.push(face.colors[u]);
+                            }
+                        }
+                        if (da < self.near && db > self.near) || (da > self.near && db < self.near)
+                        {
+                            let t = (self.near - da) / (db - da);
+                            let k = crate::mesh::edge_key(a, b);
+                            clipped.push(
+                                *intersections
+                                    .entry(k)
+                                    .or_insert_with(|| out.add_vert(p + (q - p) * t)),
+                            );
+                            if has_colors {
+                                let (x, y) = (face.colors[u], face.colors[v]);
+                                colors.push(std::array::from_fn(|j| {
+                                    x[j] + (y[j] - x[j]) * t as f32
+                                }));
+                            }
                         }
                     }
-                    if (da < self.near && db > self.near) || (da > self.near && db < self.near) {
-                        let t = (self.near - da) / (db - da);
-                        let k = crate::mesh::edge_key(a, b);
-                        clipped.push(
-                            *intersections
-                                .entry(k)
-                                .or_insert_with(|| out.add_vert(p + (q - p) * t)),
-                        );
-                        if has_colors {
-                            let (x, y) = (face.colors[u], face.colors[v]);
-                            colors.push(std::array::from_fn(|j| x[j] + (y[j] - x[j]) * t as f32));
-                        }
+                    if clipped.len() >= 3 {
+                        let index = out.add_face(clipped, face.op_id, None);
+                        out.faces[index].mat_id = face.mat_id;
+                        out.faces[index].colors = colors;
                     }
                 }
-                if clipped.len() >= 3 {
-                    let index = out.add_face(clipped, face.op_id, None);
-                    out.faces[index].mat_id = face.mat_id;
-                    out.faces[index].colors = colors;
+            }
+            if has_spans && out.faces.len() > faces_before {
+                let (ang, wt) = mesh.face_smooth_policy(i);
+                let end = out.faces.len();
+                let same = clipped_spans.last().is_some_and(|last| {
+                    last.weighted_normals == wt
+                        && match (last.smooth_angle_deg, ang) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+                            _ => false,
+                        }
+                });
+                if same {
+                    if let Some(last) = clipped_spans.last_mut() {
+                        last.face_end = end;
+                    }
+                } else {
+                    clipped_spans.push(crate::mesh::SmoothSpan {
+                        face_end: end,
+                        smooth_angle_deg: ang,
+                        weighted_normals: wt,
+                    });
                 }
             }
+        }
+        if has_spans {
+            out.set_smooth_spans(clipped_spans);
         }
         out.compact_unused_verts();
         Some(out)

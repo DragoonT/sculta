@@ -36,6 +36,9 @@ struct WorkTri {
     v: [u32; 3],
     surf: Option<SurfaceRef>,
     mat_id: u16,
+    /// Non-zero for zero-depth imprinted/split planar regions so coplanar split faces stay
+    /// distinct `ADVANCED_FACE`s in STEP instead of merging back across imprinted curves (#793).
+    split_id: u32,
 }
 
 /// Connected component of triangles sharing one canonical analytic surface (or one untagged facet).
@@ -70,6 +73,8 @@ struct BRepEdge {
     reg_a: usize,
     reg_b: usize,
     step_edge_curve_id: usize,
+    /// True when the emitted STEP edge curve is a straight `LINE` (ignoring interior mesh vertices).
+    is_line: bool,
 }
 
 type OrientedChain = (usize, bool, usize, usize);
@@ -1169,6 +1174,8 @@ fn append_analytic_step_solid_inner(
     surf_tols.clear();
     canon_map.clear();
     canon_map.resize(mesh.surfaces.len() * 2, None);
+    let (mut canon_planes, mut canon_quadrics): (SmallVec<[u32; 32]>, SmallVec<[u32; 32]>) =
+        (SmallVec::new(), SmallVec::new());
     let mut canonicalize = |sr: SurfaceRef,
                             canon_surfs: &mut Vec<AnalyticSurface>,
                             surf_tols: &mut Vec<(f64, f64)>|
@@ -1181,22 +1188,25 @@ fn append_analytic_step_solid_inner(
         if !s.is_valid() {
             return None;
         }
-        if matches!(s, AnalyticSurface::Plane { .. }) {
-            for (idx, existing) in canon_surfs.iter().enumerate() {
-                if existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol) {
-                    let mapped = SurfaceRef::new(idx as u32, true);
-                    canon_map[slot] = Some(mapped);
-                    return Some(mapped);
-                }
-            }
+        // A plane only ever matches a plane and a quadric a quadric, so search one list.
+        let is_plane = matches!(s, AnalyticSurface::Plane { .. });
+        let same_kind = if is_plane {
+            &mut canon_planes
         } else {
-            for (idx, existing) in canon_surfs.iter().enumerate() {
-                if existing.same_oriented_quadric(true, &s, true, merge_tol) {
-                    let mapped = SurfaceRef::new(idx as u32, sr.same_sense);
-                    canon_map[slot] = Some(mapped);
-                    return Some(mapped);
-                }
+            &mut canon_quadrics
+        };
+        let found = same_kind.iter().copied().find(|&idx| {
+            let existing = &canon_surfs[idx as usize];
+            if is_plane {
+                existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol)
+            } else {
+                existing.same_oriented_quadric(true, &s, true, merge_tol)
             }
+        });
+        if let Some(idx) = found {
+            let mapped = SurfaceRef::new(idx, is_plane || sr.same_sense);
+            canon_map[slot] = Some(mapped);
+            return Some(mapped);
         }
         // Normalize Plane so stored normal matches its effective outward orientation (`same_sense = true`).
         let (stored, sense) = match s {
@@ -1218,6 +1228,7 @@ fn append_analytic_step_solid_inner(
             _ => (s, sr.same_sense),
         };
         let new_id = canon_surfs.len() as u32;
+        same_kind.push(new_id);
         surf_tols.push(surface_validation_tol(&stored, char_len));
         canon_surfs.push(stored);
         let mapped = SurfaceRef::new(new_id, sense);
@@ -1250,6 +1261,7 @@ fn append_analytic_step_solid_inner(
                                    cross: Vec3,
                                    canon_sr: Option<SurfaceRef>,
                                    mat_id: u16,
+                                   split_id: u32,
                                    canon_surfs: &[AnalyticSurface],
                                    surf_tols: &[(f64, f64)]| {
         if a == b || b == c || c == a {
@@ -1301,12 +1313,18 @@ fn append_analytic_step_solid_inner(
             v: [a as u32, b as u32, c as u32],
             surf: validated,
             mat_id,
+            split_id,
         });
     };
     for (fi, face) in mesh.faces.iter().enumerate() {
         let canon_sr = face
             .surface
             .and_then(|sr| canonicalize(sr, canon_surfs, surf_tols));
+        let split_id = if face.has_tag("imprint") || face.has_tag("imprint_split") {
+            face.surface.map_or(0, |sr| sr.id + 1)
+        } else {
+            0
+        };
         let fv = &face.verts;
         let len = fv.len();
         let mat_id = face.mat_id;
@@ -1314,7 +1332,20 @@ fn append_analytic_step_solid_inner(
             let (a, b, c) = (fv[0], fv[1], fv[2]);
             let (pa, pb, pc) = (mesh.verts[a], mesh.verts[b], mesh.verts[c]);
             let cross = (pb - pa).cross(pc - pa);
-            push_tri_with_cross(a, b, c, pa, pb, pc, cross, canon_sr, mat_id, canon_surfs, surf_tols);
+            push_tri_with_cross(
+                a,
+                b,
+                c,
+                pa,
+                pb,
+                pc,
+                cross,
+                canon_sr,
+                mat_id,
+                split_id,
+                canon_surfs,
+                surf_tols,
+            );
         } else if len == 4 {
             let (i0, i1, i2, i3) = (fv[0], fv[1], fv[2], fv[3]);
             let v0 = mesh.verts[i0];
@@ -1355,18 +1386,83 @@ fn append_analytic_step_solid_inner(
                 _ => e2.len_sq() <= (e1 - e3).len_sq(),
             };
             if use_02 {
-                push_tri_with_cross(i0, i1, i2, v0, v1, v2, c012, canon_sr, mat_id, canon_surfs, surf_tols);
-                push_tri_with_cross(i0, i2, i3, v0, v2, v3, c023, canon_sr, mat_id, canon_surfs, surf_tols);
+                push_tri_with_cross(
+                    i0,
+                    i1,
+                    i2,
+                    v0,
+                    v1,
+                    v2,
+                    c012,
+                    canon_sr,
+                    mat_id,
+                    split_id,
+                    canon_surfs,
+                    surf_tols,
+                );
+                push_tri_with_cross(
+                    i0,
+                    i2,
+                    i3,
+                    v0,
+                    v2,
+                    v3,
+                    c023,
+                    canon_sr,
+                    mat_id,
+                    split_id,
+                    canon_surfs,
+                    surf_tols,
+                );
             } else {
                 let c123 = n_approx - c130;
-                push_tri_with_cross(i1, i2, i3, v1, v2, v3, c123, canon_sr, mat_id, canon_surfs, surf_tols);
-                push_tri_with_cross(i1, i3, i0, v1, v3, v0, c130, canon_sr, mat_id, canon_surfs, surf_tols);
+                push_tri_with_cross(
+                    i1,
+                    i2,
+                    i3,
+                    v1,
+                    v2,
+                    v3,
+                    c123,
+                    canon_sr,
+                    mat_id,
+                    split_id,
+                    canon_surfs,
+                    surf_tols,
+                );
+                push_tri_with_cross(
+                    i1,
+                    i3,
+                    i0,
+                    v1,
+                    v3,
+                    v0,
+                    c130,
+                    canon_sr,
+                    mat_id,
+                    split_id,
+                    canon_surfs,
+                    surf_tols,
+                );
             }
         } else if len > 4 {
             for [a, b, c] in mesh.triangulate_face(fi) {
                 let (pa, pb, pc) = (mesh.verts[a], mesh.verts[b], mesh.verts[c]);
                 let cross = (pb - pa).cross(pc - pa);
-                push_tri_with_cross(a, b, c, pa, pb, pc, cross, canon_sr, mat_id, canon_surfs, surf_tols);
+                push_tri_with_cross(
+                    a,
+                    b,
+                    c,
+                    pa,
+                    pb,
+                    pc,
+                    cross,
+                    canon_sr,
+                    mat_id,
+                    split_id,
+                    canon_surfs,
+                    surf_tols,
+                );
             }
         } else {
             skipped_face = true;
@@ -1452,6 +1548,7 @@ fn append_analytic_step_solid_inner(
             reg_components += 1;
         }
         let surf = tris[start].surf;
+        let split_id = tris[start].split_id;
         let tri_start = region_tris.len() as u32;
         if surf.is_none() {
             tri_region[start] = reg_id;
@@ -1487,7 +1584,7 @@ fn append_analytic_step_solid_inner(
                 let nbr = half_edge_tri.twin_of(ti, k);
                 let nbr_reg = tri_region[nbr];
                 if nbr_reg == u32::MAX {
-                    if tris[nbr].surf == surf {
+                    if tris[nbr].surf == surf && tris[nbr].split_id == split_id {
                         tri_region[nbr] = reg_id;
                         region_tris.push(nbr);
                     }
@@ -1911,6 +2008,7 @@ fn append_analytic_step_solid_inner(
                     reg_a: ch.reg_left as usize,
                     reg_b: ch.reg_right as usize,
                     step_edge_curve_id: 0,
+                    is_line: false,
                 });
                 if he_map[first_h] == u32::MAX {
                     he_map_touched.push(ch.first_he);
@@ -2064,6 +2162,10 @@ fn append_analytic_step_solid_inner(
         let (_, vp_end) = vert_step_ids[v_end];
         let p_start = snapped_verts[v_start];
         let p_end = snapped_verts[v_end];
+        // Guard against collapsed zero-length open edges after surface snapping (#358).
+        if !edge.is_closed && (p_start - p_end).len() <= 1e-7 * char_len {
+            return None;
+        }
 
         let surf_a = regions[edge.reg_a]
             .surf
@@ -2077,7 +2179,7 @@ fn append_analytic_step_solid_inner(
         let eff_a = surf_a.or_else(|| surf_b.and_then(|_| region_plane(edge.reg_a)));
         let eff_b = surf_b.or_else(|| surf_a.and_then(|_| region_plane(edge.reg_b)));
 
-        let curve_id = lift_edge_curve(
+        let (curve_id, is_line) = lift_edge_curve(
             &mut w,
             mesh,
             edge_verts,
@@ -2092,6 +2194,7 @@ fn append_analytic_step_solid_inner(
             curve_tol,
             edge_poly,
         )?;
+        edge.is_line = is_line;
         edge.step_edge_curve_id = w.edge_curve(vp_start, vp_end, curve_id);
     }
 
@@ -2127,27 +2230,69 @@ fn append_analytic_step_solid_inner(
             return None;
         }
 
-        // Determine surface entity and outer-bound index.
+        // Determine surface entity and outer-bound index, rejecting degenerate/inverted snapped
+        // planar faces and rotating partial cylindrical/conical ref_dir into their angular gap
+        // so the periodic UV seam never cuts through an open patch (#358).
+        let min_face_area = 1e-10 * char_len * char_len;
         let (surf_step_id, same_sense, outer_idx) = if let Some(sr) = region.surf {
-            let sid = match canon_surf_step_id[sr.id as usize] {
-                Some(id) => id,
-                None => {
-                    let id = w.surface(&canon_surfs[sr.id as usize]);
-                    canon_surf_step_id[sr.id as usize] = Some(id);
-                    id
+            let base_surf = &canon_surfs[sr.id as usize];
+            if let AnalyticSurface::Plane {
+                origin,
+                normal,
+                ref_dir,
+            } = *base_surf
+            {
+                if !validate_snapped_plane_loops(
+                    origin,
+                    normal,
+                    ref_dir,
+                    sr.same_sense,
+                    loops_buf,
+                    brep_edges,
+                    chain_verts,
+                    snapped_verts,
+                    is_brep_vert,
+                    mesh,
+                    min_face_area,
+                ) {
+                    return None;
+                }
+            }
+            let sid = if let Some(rotated) =
+                seam_free_surface_for_region(base_surf, reg_tris, tris, mesh)
+            {
+                w.surface(&rotated)
+            } else {
+                match canon_surf_step_id[sr.id as usize] {
+                    Some(id) => id,
+                    None => {
+                        let id = w.surface(base_surf);
+                        canon_surf_step_id[sr.id as usize] = Some(id);
+                        id
+                    }
                 }
             };
-            let surf = &canon_surfs[sr.id as usize];
-            let outer_i = pick_outer_loop_index(surf, sr.same_sense, loops_buf, loop_pts);
+            let outer_i = pick_outer_loop_index(base_surf, sr.same_sense, loops_buf, loop_pts);
             (sid, sr.same_sense, outer_i)
         } else {
-            // Untagged single triangle facet -> exact PLANE.
+            // Untagged single triangle facet -> exact PLANE using snapped vertices (#358).
             let t = &tris[reg_tris[0]];
-            let p0 = mesh.verts[t.v[0] as usize];
-            let p1 = mesh.verts[t.v[1] as usize];
-            let p2 = mesh.verts[t.v[2] as usize];
-            let n = (p1 - p0).cross(p2 - p0).normalized();
-            if n.len_sq() < 0.5 {
+            let v0 = t.v[0] as usize;
+            let v1 = t.v[1] as usize;
+            let v2 = t.v[2] as usize;
+            let p0 = if is_brep_vert[v0] { snapped_verts[v0] } else { mesh.verts[v0] };
+            let p1 = if is_brep_vert[v1] { snapped_verts[v1] } else { mesh.verts[v1] };
+            let p2 = if is_brep_vert[v2] { snapped_verts[v2] } else { mesh.verts[v2] };
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area2 = cross.len();
+            if !area2.is_finite() || 0.5 * area2 <= min_face_area {
+                return None;
+            }
+            let n = cross / area2;
+            // Reject facets whose orientation inverted after snapping.
+            let orig_n = (mesh.verts[v1] - mesh.verts[v0])
+                .cross(mesh.verts[v2] - mesh.verts[v0]);
+            if orig_n.dot(cross) <= 0.0 {
                 return None;
             }
             let pl = AnalyticSurface::Plane {
@@ -2447,7 +2592,43 @@ fn pick_outer_loop_index(
         return best_pos.map(|(idx, _)| idx).or(Some(0));
     }
 
-    // Curved surfaces (e.g. cylinder with 2 cap loops + side holes): pick largest spatial span.
+    // Periodic surfaces (cylinders/cones) with >= 2 loops that each wrap around the axis have no
+    // single enclosing outer boundary; emit all bounds as `FACE_BOUND` per ISO 10303-42 (#358).
+    if let AnalyticSurface::Cylinder { origin, axis, .. } | AnalyticSurface::Cone { origin, axis, .. } =
+        *surf
+    {
+        let u_ax = ortho_ref_dir(axis, None);
+        let v_ax = axis.cross(u_ax).normalized();
+        let full_rings = loops
+            .iter()
+            .filter(|lp| {
+                let pts = &loop_pts[lp.pts_start as usize..(lp.pts_start + lp.pts_len) as usize];
+                if pts.is_empty() {
+                    return false;
+                }
+                let mut total = 0.0;
+                for i in 0..pts.len() {
+                    let a = pts[i] - origin;
+                    let b = pts[(i + 1) % pts.len()] - origin;
+                    let ang0 = a.dot(v_ax).atan2(a.dot(u_ax));
+                    let ang1 = b.dot(v_ax).atan2(b.dot(u_ax));
+                    let mut d = ang1 - ang0;
+                    if d > std::f64::consts::PI {
+                        d -= std::f64::consts::TAU;
+                    } else if d < -std::f64::consts::PI {
+                        d += std::f64::consts::TAU;
+                    }
+                    total += d;
+                }
+                total.abs() > 1.5 * std::f64::consts::PI
+            })
+            .count();
+        if full_rings >= 2 {
+            return None;
+        }
+    }
+
+    // Curved surfaces with a single outer trim loop: pick largest spatial span.
     let mut best_i = 0usize;
     let mut best_span = -1.0_f64;
     for (li, lp) in loops.iter().enumerate() {
@@ -2463,6 +2644,171 @@ fn pick_outer_loop_index(
         }
     }
     Some(best_i)
+}
+
+/// Validate that a snapped planar B-Rep face has a strictly positive outer loop, strictly negative
+/// inner hole loops, and positive net area using the *actual lifted edge geometry* (for `LINE`
+/// edges, only corner vertices count, catching 2-`LINE` digons and zero-area slivers so they fall
+/// back cleanly to faceted STEP, #358).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "planar loop validator needs plane frame, loops, lifted edges, snapped vertices, mesh, and min area"
+)]
+fn validate_snapped_plane_loops(
+    origin: Vec3,
+    normal: Vec3,
+    ref_dir: Vec3,
+    same_sense: bool,
+    loops: &[BRepLoop],
+    brep_edges: &[BRepEdge],
+    chain_verts: &[usize],
+    snapped_verts: &[Vec3],
+    is_brep_vert: &[bool],
+    mesh: &PolyMesh,
+    min_area: f64,
+) -> bool {
+    let n = if same_sense { normal } else { -normal };
+    let u_ax = ortho_ref_dir(n, Some(ref_dir));
+    let v_ax = n.cross(u_ax).normalized();
+    let mut pos_count = 0usize;
+    let mut net_area = 0.0;
+    let mut pts = Vec::new();
+    for lp in loops {
+        pts.clear();
+        for &(e_idx, ss) in &lp.edges {
+            let e = &brep_edges[e_idx];
+            let ev = &chain_verts[e.v_start as usize..(e.v_start + e.v_len) as usize];
+            if e.is_line {
+                let vi = if ss {
+                    ev[0]
+                } else {
+                    let Some(&last) = ev.last() else {
+                        return false;
+                    };
+                    last
+                };
+                pts.push(if is_brep_vert[vi] {
+                    snapped_verts[vi]
+                } else {
+                    mesh.verts[vi]
+                });
+            } else if ss {
+                for &vi in &ev[..ev.len() - 1] {
+                    pts.push(if is_brep_vert[vi] {
+                        snapped_verts[vi]
+                    } else {
+                        mesh.verts[vi]
+                    });
+                }
+            } else {
+                for &vi in ev[1..].iter().rev() {
+                    pts.push(if is_brep_vert[vi] {
+                        snapped_verts[vi]
+                    } else {
+                        mesh.verts[vi]
+                    });
+                }
+            }
+        }
+        let m = pts.len();
+        if m < 3 {
+            return false;
+        }
+        let mut area2 = 0.0;
+        for i in 0..m {
+            let a = pts[i] - origin;
+            let b = pts[(i + 1) % m] - origin;
+            area2 += a.dot(u_ax) * b.dot(v_ax) - a.dot(v_ax) * b.dot(u_ax);
+        }
+        let area = 0.5 * area2;
+        if !area.is_finite() || area.abs() <= min_area {
+            return false;
+        }
+        if area > 0.0 {
+            pos_count += 1;
+        }
+        net_area += area;
+    }
+    pos_count >= 1 && net_area > min_area
+}
+
+/// For partial-angle `Cylinder` or `Cone` regions (angular gap > 0.25 rad), rotate `ref_dir`
+/// to point into the midpoint of the largest angular gap so the STEP periodic UV seam (`u = 0`)
+/// never bisects the face interior (#358).
+fn seam_free_surface_for_region(
+    surf: &AnalyticSurface,
+    region_tris: &[usize],
+    tris: &[WorkTri],
+    mesh: &PolyMesh,
+) -> Option<AnalyticSurface> {
+    let (origin, axis) = match *surf {
+        AnalyticSurface::Cylinder { origin, axis, .. }
+        | AnalyticSurface::Cone { origin, axis, .. } => (origin, axis.normalized()),
+        _ => return None,
+    };
+    let u = ortho_ref_dir(axis, None);
+    let v = axis.cross(u).normalized();
+    let mut angles = Vec::with_capacity(region_tris.len() * 3);
+    for &ti in region_tris {
+        for &vi in &tris[ti].v {
+            let d = mesh.verts[vi as usize] - origin;
+            let rad = d - axis * d.dot(axis);
+            if rad.len_sq() > 1e-18 {
+                angles.push(rad.dot(v).atan2(rad.dot(u)));
+            }
+        }
+    }
+    if angles.len() < 3 {
+        return None;
+    }
+    angles.sort_by(|a, b| a.total_cmp(b));
+    let mut max_gap = 0.0_f64;
+    let mut gap_mid = 0.0_f64;
+    for i in 0..angles.len() {
+        let a0 = angles[i];
+        let (a1, gap) = if i + 1 < angles.len() {
+            (angles[i + 1], angles[i + 1] - a0)
+        } else {
+            let g = std::f64::consts::TAU + angles[0] - a0;
+            (a0 + g, g)
+        };
+        if gap > max_gap {
+            max_gap = gap;
+            gap_mid = 0.5 * (a0 + a1);
+        }
+    }
+    if max_gap <= 0.25 {
+        return None;
+    }
+    let (sm, cm) = gap_mid.sin_cos();
+    let new_ref = (u * cm + v * sm).normalized();
+    match *surf {
+        AnalyticSurface::Cylinder {
+            origin,
+            axis,
+            radius,
+            ..
+        } => Some(AnalyticSurface::Cylinder {
+            origin,
+            axis,
+            ref_dir: new_ref,
+            radius,
+        }),
+        AnalyticSurface::Cone {
+            origin,
+            axis,
+            base_radius,
+            semi_angle,
+            ..
+        } => Some(AnalyticSurface::Cone {
+            origin,
+            axis,
+            ref_dir: new_ref,
+            base_radius,
+            semi_angle,
+        }),
+        _ => None,
+    }
 }
 
 /// Detect an interior singular cone apex (radius == 0) not lying on any boundary edge so it can be
@@ -2518,13 +2864,13 @@ fn lift_edge_curve(
     char_len: f64,
     curve_tol: f64,
     poly: &mut Vec<Vec3>,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     // Both sides untagged -> straight LINE segment (every untagged triangle edge has len 2).
     let (Some(sa), Some(sb)) = (surf_a, surf_b) else {
         if is_closed || verts.len() > 2 {
             return None;
         }
-        return Some(w.line_curve(cp_start, p_start, p_end));
+        return Some((w.line_curve(cp_start, p_start, p_end), true));
     };
 
     // Build polyline with snapped endpoints and original interior witnesses inside reusable scratch.
@@ -2543,22 +2889,22 @@ fn lift_edge_curve(
     // 1. Plane ∩ Plane -> LINE (if collinear).
     if matches!(sa, AnalyticSurface::Plane { .. }) && matches!(sb, AnalyticSurface::Plane { .. }) {
         if !is_closed && is_polyline_collinear(poly, curve_tol) {
-            return Some(w.line_curve(cp_start, p_start, p_end));
+            return Some((w.line_curve(cp_start, p_start, p_end), true));
         }
         return None;
     }
 
     // 2. Closed-form analytic intersection (LINE / CIRCLE / ELLIPSE) for Plane∩Quadric,
     //    equal-radius intersecting cylinders, and coaxial quadric pairs.
-    if let Some(curve_id) = try_closed_form_curve(w, sa, sb, poly, is_closed, cp_start, curve_tol) {
-        return Some(curve_id);
+    if let Some(res) = try_closed_form_curve(w, sa, sb, poly, is_closed, cp_start, curve_tol) {
+        return Some(res);
     }
 
     // 2b. Tangent/ruling straight-line intersection between curved surfaces -> exact LINE.
     if !is_closed && is_polyline_collinear(poly, curve_tol) {
         let mid = (p_start + p_end) * 0.5;
         if sa.signed_distance(mid).abs() <= curve_tol && sb.signed_distance(mid).abs() <= curve_tol {
-            return Some(w.line_curve(cp_start, p_start, p_end));
+            return Some((w.line_curve(cp_start, p_start, p_end), true));
         }
     }
 
@@ -2568,13 +2914,13 @@ fn lift_edge_curve(
     if let Some(curve_id) =
         lift_implicit_hermite_bspline(w, sa, sb, poly, is_closed, char_len, curve_tol)
     {
-        return Some(curve_id);
+        return Some((curve_id, false));
     }
 
     // Fallback for short straight edges on mixed untagged-facet seams where exact endpoints sit
     // slightly off the quadric due to upstream polyhedral chord sagitta.
     if has_untagged_side && !is_closed && verts.len() == 2 {
-        return Some(w.line_curve(cp_start, p_start, p_end));
+        return Some((w.line_curve(cp_start, p_start, p_end), true));
     }
     None
 }
@@ -2658,6 +3004,71 @@ fn verify_ellipse_poly(
     })
 }
 
+/// Verify that an open or closed conic arc (`CIRCLE` or `ELLIPSE`) progresses monotonically CCW
+/// around `axis` through all points of `poly`, and that its geometric midpoint lies on both
+/// intersecting surfaces (preventing wrong-bisector or complementary-arc orientation flips in OCCT, #358).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ellipse arc verifier takes ellipse frame, radii, polyline, intersecting surfaces, and tolerance"
+)]
+fn verify_ellipse_arc_monotonic(
+    center: Vec3,
+    axis: Vec3,
+    major_dir: Vec3,
+    semi_major: f64,
+    semi_minor: f64,
+    poly: &[Vec3],
+    is_closed: bool,
+    sa: &AnalyticSurface,
+    sb: &AnalyticSurface,
+    tol: f64,
+) -> bool {
+    if poly.len() < 2 {
+        return false;
+    }
+    let z_ax = axis.normalized();
+    let x_ax = major_dir.normalized();
+    let y_ax = z_ax.cross(x_ax).normalized();
+    let param = |p: Vec3| -> f64 {
+        let d = p - center;
+        (d.dot(y_ax) / semi_minor).atan2(d.dot(x_ax) / semi_major)
+    };
+    let t0 = param(poly[0]);
+    let mut prev = 0.0_f64;
+    for &p in &poly[1..] {
+        let mut dt = param(p) - t0 - prev;
+        while dt < -1e-6 {
+            dt += std::f64::consts::TAU;
+        }
+        while dt >= std::f64::consts::TAU - 1e-6 {
+            dt -= std::f64::consts::TAU;
+        }
+        if dt <= 1e-6 || dt >= std::f64::consts::PI - 1e-3 {
+            return false;
+        }
+        prev += dt;
+    }
+    if is_closed {
+        if (prev - std::f64::consts::TAU).abs() > 0.1 {
+            return false;
+        }
+    } else {
+        if prev <= 1e-4 || prev >= std::f64::consts::TAU - 1e-3 {
+            return false;
+        }
+        // Check that the CCW midpoint of the conic arc actually lies on both intersecting surfaces.
+        let t_mid = t0 + 0.5 * prev;
+        let (sm, cm) = t_mid.sin_cos();
+        let p_mid = center + x_ax * (semi_major * cm) + y_ax * (semi_minor * sm);
+        if sa.signed_distance(p_mid).abs() > tol * 2.0
+            || sb.signed_distance(p_mid).abs() > tol * 2.0
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Try exact closed-form `LINE`, `CIRCLE`, or `ELLIPSE` lifting for `sa ∩ sb`.
 fn try_closed_form_curve(
     w: &mut StepWriter<'_>,
@@ -2667,7 +3078,7 @@ fn try_closed_form_curve(
     is_closed: bool,
     cp_start: usize,
     tol: f64,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let p_start = poly[0];
     let p_end = *poly.last()?;
 
@@ -2697,7 +3108,7 @@ fn try_closed_form_curve(
             if denom.abs() < 1e-8 {
                 // Plane parallel to cylinder axis -> generator LINE.
                 if !is_closed && is_polyline_collinear(poly, tol) {
-                    return Some(w.line_curve(cp_start, p_start, p_end));
+                    return Some((w.line_curve(cp_start, p_start, p_end), true));
                 }
                 return None;
             }
@@ -2708,7 +3119,7 @@ fn try_closed_form_curve(
                 if verify_circle_poly(center, ca, r, poly, tol) {
                     let axis = orient_ccw_axis(center, ca, poly);
                     let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                    return Some(w.circle_curve(center, axis, ref_dir, r));
+                    return Some((w.circle_curve(center, axis, ref_dir, r), false));
                 }
             } else {
                 // Oblique plane ∩ cylinder -> exact ELLIPSE!
@@ -2718,7 +3129,10 @@ fn try_closed_form_curve(
                 let semi_major = r / denom.abs();
                 let axis = orient_ccw_axis(center, pn, poly);
                 if verify_ellipse_poly(center, axis, major_dir, semi_major, semi_minor, poly, tol) {
-                    return Some(w.ellipse_curve(center, axis, major_dir, semi_major, semi_minor));
+                    return Some((
+                        w.ellipse_curve(center, axis, major_dir, semi_major, semi_minor),
+                        false,
+                    ));
                 }
             }
             None
@@ -2745,10 +3159,10 @@ fn try_closed_form_curve(
                 if r > 1e-9 && verify_circle_poly(center, ca, r, poly, tol) {
                     let axis = orient_ccw_axis(center, ca, poly);
                     let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                    return Some(w.circle_curve(center, axis, ref_dir, r));
+                    return Some((w.circle_curve(center, axis, ref_dir, r), false));
                 }
             } else if !is_closed && is_polyline_collinear(poly, tol) {
-                return Some(w.line_curve(cp_start, p_start, p_end));
+                return Some((w.line_curve(cp_start, p_start, p_end), true));
             }
             None
         }
@@ -2772,7 +3186,7 @@ fn try_closed_form_curve(
                 if verify_circle_poly(center, pn, cr, poly, tol) {
                     let axis = orient_ccw_axis(center, pn, poly);
                     let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                    return Some(w.circle_curve(center, axis, ref_dir, cr));
+                    return Some((w.circle_curve(center, axis, ref_dir, cr), false));
                 }
             }
             None
@@ -2808,7 +3222,7 @@ fn try_closed_form_curve(
                     if verify_circle_poly(center, ta, cr, poly, tol) {
                         let axis = orient_ccw_axis(center, ta, poly);
                         let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                        return Some(w.circle_curve(center, axis, ref_dir, cr));
+                        return Some((w.circle_curve(center, axis, ref_dir, cr), false));
                     }
                 }
             } else if ta.dot(pn).abs() < 1e-8 && (po - tc).dot(pn).abs() <= tol {
@@ -2823,7 +3237,7 @@ fn try_closed_form_curve(
                 if verify_circle_poly(center, pn, minor_radius, poly, tol) {
                     let axis = orient_ccw_axis(center, pn, poly);
                     let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                    return Some(w.circle_curve(center, axis, ref_dir, minor_radius));
+                    return Some((w.circle_curve(center, axis, ref_dir, minor_radius), false));
                 }
             }
             None
@@ -2867,13 +3281,22 @@ fn try_closed_form_curve(
                     let major_dir = pn.cross(minor_dir).normalized();
                     let axis = orient_ccw_axis(center, pn, poly);
                     if verify_ellipse_poly(center, axis, major_dir, semi_major, semi_minor, poly, tol)
-                    {
-                        return Some(w.ellipse_curve(
+                        && verify_ellipse_arc_monotonic(
                             center,
                             axis,
                             major_dir,
                             semi_major,
                             semi_minor,
+                            poly,
+                            is_closed,
+                            s0,
+                            s1,
+                            tol,
+                        )
+                    {
+                        return Some((
+                            w.ellipse_curve(center, axis, major_dir, semi_major, semi_minor),
+                            false,
                         ));
                     }
                 }
@@ -2905,7 +3328,7 @@ fn try_closed_form_curve(
                     if verify_circle_poly(center, ax, cr, poly, tol) {
                         let axis = orient_ccw_axis(center, ax, poly);
                         let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                        return Some(w.circle_curve(center, axis, ref_dir, cr));
+                        return Some((w.circle_curve(center, axis, ref_dir, cr), false));
                     }
                 }
             }
@@ -2934,7 +3357,7 @@ fn try_closed_form_curve(
                 if verify_circle_poly(center, ax, r_exact, poly, tol) {
                     let axis = orient_ccw_axis(center, ax, poly);
                     let ref_dir = ortho_ref_dir(axis, Some(p_start - center));
-                    return Some(w.circle_curve(center, axis, ref_dir, r_exact));
+                    return Some((w.circle_curve(center, axis, ref_dir, r_exact), false));
                 }
             }
             None
@@ -3502,10 +3925,10 @@ mod tests {
         // Verify `build_half_edges_into` accepts a closed tetrahedron, resolves `get_he` in both
         // directions (`u < v` and `u > v`), and rejects duplicate directed half-edges in all orderings.
         let tet = [
-            WorkTri { v: [0, 2, 1], surf: None, mat_id: 0 },
-            WorkTri { v: [0, 1, 3], surf: None, mat_id: 0 },
-            WorkTri { v: [1, 2, 3], surf: None, mat_id: 0 },
-            WorkTri { v: [2, 0, 3], surf: None, mat_id: 0 },
+            WorkTri { v: [0, 2, 1], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [0, 1, 3], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [1, 2, 3], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [2, 0, 3], surf: None, mat_id: 0, split_id: 0 },
         ];
         let mut head = vec![u32::MAX; 4];
         let mut edges = Vec::new();
@@ -3533,7 +3956,7 @@ mod tests {
         ] {
             let bad_tris: Vec<WorkTri> = bad
                 .into_iter()
-                .map(|v| WorkTri { v, surf: None, mat_id: 0 })
+                .map(|v| WorkTri { v, surf: None, mat_id: 0, split_id: 0 })
                 .collect();
             head.fill(u32::MAX);
             assert!(!build_half_edges_into(4, &bad_tris, &mut head, &mut edges, &mut twin_he));
@@ -3597,12 +4020,12 @@ mod tests {
         let mut head = vec![u32::MAX; 8];
         let mut edges = Vec::new();
         let mut twin_he = Vec::new();
-        let one_tri = [WorkTri { v: [0, 1, 2], surf: None, mat_id: 0 }];
+        let one_tri = [WorkTri { v: [0, 1, 2], surf: None, mat_id: 0, split_id: 0 }];
         assert!(!build_half_edges_into(3, &one_tri, &mut head, &mut edges, &mut twin_he));
         head.fill(u32::MAX);
         let two_disjoint = [
-            WorkTri { v: [0, 1, 2], surf: None, mat_id: 0 },
-            WorkTri { v: [3, 4, 5], surf: None, mat_id: 0 },
+            WorkTri { v: [0, 1, 2], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [3, 4, 5], surf: None, mat_id: 0, split_id: 0 },
         ];
         assert!(!build_half_edges_into(6, &two_disjoint, &mut head, &mut edges, &mut twin_he));
     }
@@ -3615,10 +4038,10 @@ mod tests {
         let mut edges = Vec::new();
         let mut twin_he = Vec::new();
         let dup_twin = [
-            WorkTri { v: [0, 1, 2], surf: None, mat_id: 0 },
-            WorkTri { v: [1, 0, 3], surf: None, mat_id: 0 },
-            WorkTri { v: [1, 0, 4], surf: None, mat_id: 0 },
-            WorkTri { v: [2, 3, 4], surf: None, mat_id: 0 },
+            WorkTri { v: [0, 1, 2], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [1, 0, 3], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [1, 0, 4], surf: None, mat_id: 0, split_id: 0 },
+            WorkTri { v: [2, 3, 4], surf: None, mat_id: 0, split_id: 0 },
         ];
         assert!(!build_half_edges_into(5, &dup_twin, &mut head, &mut edges, &mut twin_he));
         assert!(twin_he.is_empty());

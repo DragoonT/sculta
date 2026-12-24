@@ -1,6 +1,6 @@
 # MCP, JS/TS/Edge, and HTTP API reference
 
-Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crates/sculta-mcp/src/main.rs`, `bin/sculta-mcp.mjs`, `lib/edge.mjs`, `lib/workerd.mjs`, `lib/index.mjs`, `lib/index.d.ts`, and `crates/sculta-server/src/main.rs`).
+Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.8` (`crates/sculta-mcp/src/main.rs`, `bin/sculta-mcp.mjs`, `lib/edge.mjs`, `lib/workerd.mjs`, `lib/index.mjs`, `lib/index.d.ts`, and `crates/sculta-server/src/main.rs`).
 
 ## MCP stdio JSON-RPC 2.0 API
 
@@ -8,7 +8,7 @@ Exact interface contracts verified against `wrong-nebula/sculta` `v0.4.6` (`crat
 - **Transport**: newline-delimited JSON-RPC 2.0 over stdin/stdout.
 - **Frame limit** (native server): a single request line larger than 16 MiB is rejected with JSON-RPC error `-32600`; the rest of the line is drained and the session stays usable.
 - **Protocol version**: `"2024-11-05"`.
-- **Server identity**: `{ "name": "sculta-mcp", "version": "0.4.6" }`.
+- **Server identity**: `{ "name": "sculta-mcp", "version": "0.4.8" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Token budget**: The contributor ceiling is fewer than 800 `o200k` tokens across all four tool definitions.
 - **File-access roots (opt-in)**: start either server with `--root DIR` (repeatable) or `SCULTA_MCP_ROOT=DIR[:DIR]` to confine `eval.out`, `export.path`/`paths`, and `load()`/`import()` files to those folders. Symlinks (including dangling links) are resolved and `..` is collapsed before the check; a request with any path outside the roots is refused whole, before anything is written. Without a root the servers keep their unrestricted behaviour. The native `sculta-mcp`, `sculta-print --mcp` and `sculta-cad --mcp` exit 2 when a root is blank, a `--root` has no folder, or a root is not an existing folder. Recommended whenever an agent can be steered by untrusted content.
@@ -94,7 +94,7 @@ Binary built with `cargo build --profile static-release -p sculta-server` (exclu
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /health` | None | `200 OK` JSON: `{"status":"ok","version":"0.4.6","workers":N}` |
+| `GET /health` | None | `200 OK` JSON: `{"status":"ok","version":"0.4.8","workers":N}` |
 | `GET /spec` | Optional query `gbnf=1`, `dialect=compact`, or `topic=<name>` | `200 OK` `text/plain; charset=utf-8` |
 | `POST /v1/eval` | JSON `{ code, strict?, dialect?, format?, size?, part?, unit?, assets? }` | `format="json"` (default) returns JSON (`ok`, `elapsed_ms`, `text`, `parts`, `diff`, `warnings`); `format="text"` returns `text/plain`; `glb`, `obj`, `stl`, `3mf`, `step`/`stp`, `png`, `svg` return binary + `X-Sculta-*` headers. |
 | `POST /v1/process` | JSON `{ asset_base64, input_format?, output_format?, size?, yup?, scale?, center_z0?, decimate?, target_faces?, unit? }` | `scale` accepts a uniform number or `[sx, sy, sz]`; `target_faces` works with or without `decimate`. Returns binary mesh/render (`output_format` defaults to `"glb"`) + `X-Sculta-*` headers. |

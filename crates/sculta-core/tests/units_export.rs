@@ -120,7 +120,7 @@ fn an_fbx_export_names_the_glb_route() {
         let e = e.unwrap_or_else(|| panic!("export site {site} accepted .fbx"));
         assert!(e.contains("(supported: .glb") && e.contains("export .glb and convert it in Blender"), "site {site}: {e}");
     }
-    let e = export_mesh_bytes(&m, "dae").err().unwrap_or_default();
+    let e = export_mesh_bytes(&m, "iges").err().unwrap_or_default();
     assert!(e.contains("(supported: .glb") && !e.contains("Blender"), "other extensions keep the plain list: {e}");
 }
 

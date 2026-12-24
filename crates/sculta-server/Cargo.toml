@@ -4,11 +4,25 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Zero-dependency headless multi-threaded HTTP microservice for Sculta 3D synthesis & runtime asset processing"
 
 [[bin]]
 name = "sculta-server"
 path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/sculta-server-linux-{ target-arch }-musl{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install", "compile"]
+
+[package.metadata.binstall.overrides.'cfg(target_os = "macos")']
+pkg-url = "{ repo }/releases/download/v{ version }/sculta-server-macos-{ target-arch }{ archive-suffix }"
+
+[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
+pkg-url = "{ repo }/releases/download/v{ version }/sculta-server-windows-{ target-arch }{ archive-suffix }"
+pkg-fmt = "zip"
 
 [dependencies]
 sculta-core = { path = "../sculta-core" }

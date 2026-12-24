@@ -2,8 +2,10 @@
 //! diagnostic heatmap, slicer-ready .3mf / .step export, CLI, and opt-in MCP.
 
 pub mod bvh;
+pub mod calibration;
 pub mod dfm;
 pub mod export_3mf;
+pub mod gate;
 pub mod heatmap;
 pub mod mcp;
 pub mod orient;
@@ -11,13 +13,23 @@ pub mod profiles;
 pub mod units;
 
 pub use bvh::{BvhTri, ClosestPointHit, RayHit, TriBvh};
+pub use calibration::{
+    resolve_bore_fit, BoreOrientation, CalibrationStatus, FitCalibrationEntry,
+    FitCalibrationProfile, FitResolution,
+};
 pub use dfm::{
-    audit_mesh, audit_scene, CompactDfmIssue, CompactDfmReport, DfmCheckStatus, DfmIssue,
-    DfmOptions, DfmReport, FaceSeverity, PrintStats, SummaryDfmReport,
+    audit_mesh, audit_scene, compute_checked_pose, CheckedPose, CompactDfmIssue, CompactDfmReport,
+    DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, FaceSeverity, PlacementMode, PrintStats,
+    SummaryDfmReport,
 };
 pub use export_3mf::{
     export_3mf_bytes, export_3mf_scene_bytes, export_step_mm_bytes, export_step_scaled_mm_bytes,
     Export3mfOptions,
+};
+pub use gate::{
+    verify_spec_on_mesh, BboxRequirement, BoreAxis, BoreErrors, BoreKind, BoreRequirement,
+    ExpectedBoreValues, FeatureCheckResult, FeatureCheckStatus, MeasuredBoreValues, SpecContract,
+    SpecEvalContext, SpecReport, UncheckedFeature,
 };
 pub use heatmap::{
     build_heatmap_mesh, build_heatmap_scene_mesh, merge_scene_for_heatmap, render_heatmap_png,

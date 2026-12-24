@@ -19,13 +19,13 @@ Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) â€
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
     }
   }
 }
 ```
 
-> Also see [`docs/agent-setup.md`](docs/agent-setup.md) for an agent-driven interactive setup runbook and [`SKILL.md`](SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
+> Also see [`docs/agent-setup.md`](docs/agent-setup.md) for an agent-driven interactive setup runbook and [`skills/sculta/SKILL.md`](skills/sculta/SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
 
 ### Exposed Tools
 | Tool | Purpose |

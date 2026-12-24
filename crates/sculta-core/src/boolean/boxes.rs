@@ -3,6 +3,7 @@
 //! faces directly so welding triangle fragments cannot erase a thin overlap.
 
 use super::{split_touching_solids, Aabb, BoolOp, ColorSrc, Face, NormFrame, PolyMesh, SurfaceRef, Vec3};
+use crate::sorting::SharedSort;
 
 /// Both diagonals of a rectangular face have equal length. Starting each
 /// quad one corner later flips the triangulator's tie break without moving
@@ -52,7 +53,7 @@ fn keep_face(out: &mut PolyMesh, source: &Face, verts: &[Vec3], colors: Option<&
                 cuts.push(id);
             }
         }
-        cuts.sort_unstable_by(|&a, &b| {
+        cuts.sort_shared_by(|&a, &b| {
             (out.verts[a] - p)
                 .len_sq()
                 .total_cmp(&(out.verts[b] - p).len_sq())
@@ -243,5 +244,120 @@ pub(super) fn combine(
         keep_face(&mut out, &source[index], &verts, colors_for(index));
     }
     split_touching_solids(&mut out, &super::NO_FROZEN);
+    Some(out)
+}
+
+/// Exact single-plane half-space clip when `b` is an axis-aligned box whose 5 non-cutting faces
+/// strictly enclose `a` and only 1 face plane cuts through `a` (`Difference` or `Intersect`).
+/// Avoids huge-box triangle/triangle grazing seams on dense remeshed or imported meshes (#805).
+pub(super) fn single_plane_slab_cut(
+    a: &PolyMesh,
+    b: &PolyMesh,
+    bounds: [Aabb; 2],
+    op: BoolOp,
+    b_name: Option<&str>,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    if !matches!(op, BoolOp::Difference | BoolOp::Intersect) {
+        return None;
+    }
+    if a.faces.is_empty()
+        || a.faces.iter().any(|f| !f.colors.is_empty())
+        || b.faces.iter().any(|f| !f.colors.is_empty())
+    {
+        return None;
+    }
+    let b_sides = sides(b, bounds[1])?;
+    let a_min = bounds[0].min.to_array();
+    let a_max = bounds[0].max.to_array();
+    let b_min = bounds[1].min.to_array();
+    let b_max = bounds[1].max.to_array();
+    let scale = bounds[0].size().len().max(1e-6);
+    let eps = 1e-6 * scale;
+
+    let mut cut_plane: Option<(usize, usize, f64)> = None;
+    for axis in 0..3 {
+        let lo_strictly_outside = b_min[axis] <= a_min[axis] - eps;
+        let hi_strictly_outside = b_max[axis] >= a_max[axis] + eps;
+        let lo_cuts = b_min[axis] > a_min[axis] + eps && b_min[axis] < a_max[axis] - eps;
+        let hi_cuts = b_max[axis] > a_min[axis] + eps && b_max[axis] < a_max[axis] - eps;
+
+        if lo_cuts && hi_strictly_outside {
+            if cut_plane.is_some() {
+                return None;
+            }
+            cut_plane = Some((axis, 0, b_min[axis]));
+        } else if hi_cuts && lo_strictly_outside {
+            if cut_plane.is_some() {
+                return None;
+            }
+            cut_plane = Some((axis, 1, b_max[axis]));
+        } else if !(lo_strictly_outside && hi_strictly_outside) {
+            return None;
+        }
+    }
+
+    let (cut_axis, cut_side, plane_pos) = cut_plane?;
+    let mut n_out_arr = [0.0; 3];
+    n_out_arr[cut_axis] = if cut_side == 1 { 1.0 } else { -1.0 };
+    let n_out = Vec3::from_array(n_out_arr);
+
+    // `bisect_plane_direct` keeps `dir · x <= d_plane` with cap outward normal `+dir`.
+    // For Difference (`a \ b`), keep the side outside `b`'s cutting face (`-n_out`).
+    // For Intersect (`a ∩ b`), keep the side inside `b`'s cutting face (`+n_out`).
+    let dir = if op == BoolOp::Difference { -n_out } else { n_out };
+    let d_plane = dir.dot(Vec3::from_array({
+        let mut p = [0.0; 3];
+        p[cut_axis] = plane_pos;
+        p
+    }));
+
+    let mut out = crate::remesh::bisect_plane_direct(a, dir, d_plane, op_id)?;
+    if out.faces.is_empty() {
+        return Some(out);
+    }
+
+    // Transfer material, tags, and analytic Plane surface from `b`'s cutting face onto the cap.
+    let cap_src_fi = b_sides[cut_axis][cut_side];
+    let cap_src = &b.faces[cap_src_fi];
+    let cap_mat_id = if !b.materials.is_empty() {
+        if out.materials.is_empty() {
+            out.materials.push(crate::mesh::Material::default());
+        }
+        let b_mat = &b.materials[cap_src.mat_id as usize];
+        if let Some(pos) = out
+            .materials
+            .iter()
+            .position(|m| m.name == b_mat.name && m.color == b_mat.color)
+        {
+            pos as u16
+        } else {
+            let idx = out.materials.len() as u16;
+            out.materials.push(b_mat.clone());
+            idx
+        }
+    } else {
+        0
+    };
+
+    let cap_surf = {
+        let origin = dir * d_plane;
+        let sid = out.add_surface(crate::analytic::AnalyticSurface::plane(origin, dir));
+        Some(SurfaceRef::new(sid, true))
+    };
+
+    let mut cap_tags = cap_src.tags.clone();
+    if let Some(name) = b_name {
+        cap_tags.push(crate::mesh::Tag::from(format!("bool:{name}")));
+    }
+
+    for f in &mut out.faces {
+        if f.op_id == op_id && f.tags.iter().any(|t| t.as_str() == "bisect_cap") {
+            f.mat_id = cap_mat_id;
+            f.tags = cap_tags.clone();
+            f.lineage = cap_src.lineage;
+            f.surface = cap_surf;
+        }
+    }
     Some(out)
 }

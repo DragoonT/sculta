@@ -433,8 +433,8 @@ fn the_grammar_accepts_every_script_in_the_repository() {
         repo_root().display()
     );
     assert!(
-        valid.iter().any(|(l, _)| l.starts_with("SKILL.md:")),
-        "no ```sculta blocks found in SKILL.md"
+        valid.iter().any(|(l, _)| l.starts_with("skills/sculta/SKILL.md:")),
+        "no ```sculta blocks found in skills/sculta/SKILL.md"
     );
     let mut refused = Vec::new();
     for (label, script) in &valid {
@@ -496,6 +496,7 @@ fn grammar_and_parser_agree_on_comments_strings_and_comprehensions() {
         "p = box(1,1,1) | mat(\"a\\b\nc\")",
         "pairs = [(7,2)] + [(4,3)]\na = [i // j for (i,j,) in pairs]",
         "p = icosphere(1) | mat(\"tile_\" + 1)",
+        "xs = [i * 2 for i in range(6) if i < 4 and i != 1]\nv = 1 if not(0 <= 3 < 5) else 2\np = box(1,1,2) | deform(\"shear\", axis=z, angle=15, dir=-y)",
     ] {
         eval_script(&mut Scene::new(), Dialect::Pipe, script)
             .unwrap_or_else(|err| panic!("{script:?}: {err}"));

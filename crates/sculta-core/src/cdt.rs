@@ -112,6 +112,12 @@ impl CdtScratch {
     }
 
     #[inline]
+    pub fn constrain(&mut self, a: u32, b: u32) -> Option<()> {
+        self.cdt
+            .constrain_with_queue(a, b, &mut self.constrain_queue)
+    }
+
+    #[inline]
     pub fn constrain_segments(&mut self) -> Option<()> {
         for pair in self.seg_idx.chunks_exact(2) {
             self.cdt.constrain_with_queue(pair[0], pair[1], &mut self.constrain_queue)?;
@@ -787,9 +793,16 @@ impl Cdt {
         let tol_cross = self.tol * len;
         let inv_len_sq = 1.0 / len_sq;
         let s_eps = self.tol / len;
+        let min_x = pa[0].min(pb[0]) - self.tol;
+        let max_x = pa[0].max(pb[0]) + self.tol;
+        let min_y = pa[1].min(pb[1]) - self.tol;
+        let max_y = pa[1].max(pb[1]) + self.tol;
         // A vertex lying on the segment splits it.
         let mut on_seg: Option<(f64, u32)> = None;
         let mut consider = |w: u32, pw: [f64; 2]| {
+            if pw[0] < min_x || pw[0] > max_x || pw[1] < min_y || pw[1] > max_y {
+                return;
+            }
             let s = ((pw[0] - pa[0]) * dx + (pw[1] - pa[1]) * dy) * inv_len_sq;
             if s > s_eps && (1.0 - s) > s_eps && on_seg.is_none_or(|(s0, _)| s < s0) {
                 on_seg = Some((s, w));

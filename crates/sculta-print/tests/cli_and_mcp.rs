@@ -49,7 +49,13 @@ fn run_cli(args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let mut child = cmd.spawn().expect("spawn sculta-print");
     if let Some(bytes) = stdin_data {
         let mut stdin = child.stdin.take().expect("open stdin");
-        stdin.write_all(bytes).expect("write stdin");
+        if let Err(e) = stdin.write_all(bytes) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "write stdin: {e}"
+            );
+        }
     }
     child.wait_with_output().expect("wait sculta-print")
 }
@@ -115,11 +121,11 @@ fn test_cli_profiles_subcommand() {
     let all = run_cli(&["profiles", "--json"], None);
     assert_eq!(all.status.code(), Some(0));
     let v: Value = serde_json::from_slice(&all.stdout).expect("profiles json");
-    assert_eq!(v["printers"].as_array().unwrap().len(), 18);
+    assert_eq!(v["printers"].as_array().unwrap().len(), 20);
     assert_eq!(v["materials"].as_array().unwrap().len(), 9);
     assert_eq!(v["heat_inserts"].as_array().unwrap().len(), 6);
 
-    for (tech, expected_printers) in [("fdm", 14), ("sla", 3), ("msla", 3), ("sls", 1)] {
+    for (tech, expected_printers) in [("fdm", 16), ("sla", 3), ("msla", 3), ("sls", 1)] {
         let out = run_cli(&["profiles", "--tech", tech, "--json"], None);
         assert_eq!(out.status.code(), Some(0));
         let j: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -471,8 +477,23 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"print_profiles","arguments":{"tech":"sla"}}}"#,
     );
     assert_eq!(prof["result"]["isError"], false);
-    let prof_json: Value = serde_json::from_str(prof["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prof_raw = prof["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!prof_raw.contains('\n'), "print_profiles MCP response must be compact JSON");
+    let prof_json: Value = serde_json::from_str(prof_raw).unwrap();
     assert_eq!(prof_json["printers"].as_array().unwrap().len(), 3);
+    // Summary default omits verbose notes/exclusion_zones; printer lookup returns the full profile.
+    assert!(prof_json["printers"][0].get("exclusion_zones").is_none());
+    let single_prof = send_and_read(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":801,"method":"tools/call","params":{"name":"print_profiles","arguments":{"printer":"bambu_x1c"}}}"#,
+    );
+    assert_eq!(single_prof["result"]["isError"], false);
+    let sp_json: Value =
+        serde_json::from_str(single_prof["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(sp_json["printer"]["id"], "bambu_x1c");
+    assert!(sp_json["printer"].get("exclusion_zones").is_some());
 
     // 7. print_check (inline script + failing file with heatmap_out)
     let inline_chk = send_and_read(
@@ -518,10 +539,20 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         .to_string(),
     );
     assert_eq!(fail_chk["result"]["isError"], false);
-    let fail_rep: Value =
-        serde_json::from_str(fail_chk["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let fail_text = fail_chk["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!fail_text.contains('\n'), "print_check MCP JSON must be compact");
+    let fail_rep: Value = serde_json::from_str(fail_text).unwrap();
     assert_eq!(fail_rep["printable"], false);
-    assert_png_valid(&std::fs::read(&hm_mcp).unwrap());
+    let hm_bytes = std::fs::read(&hm_mcp).unwrap();
+    assert_png_valid(&hm_bytes);
+    // #797: heatmap PNG is also returned inline as an MCP image content block.
+    assert_eq!(fail_chk["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(fail_chk["result"]["content"][1]["type"], "image");
+    assert_eq!(fail_chk["result"]["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        fail_chk["result"]["content"][1]["data"].as_str().unwrap(),
+        sculta_core::base64_encode(&hm_bytes)
+    );
 
     // 8. print_prep (auto-orient + out .3mf + heatmap_out)
     let prep_out = dir.join("prep.3mf");
@@ -546,12 +577,30 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         .to_string(),
     );
     assert_eq!(prep["result"]["isError"], false);
-    let prep_json: Value =
-        serde_json::from_str(prep["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prep_text = prep["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!prep_text.contains('\n'), "print_prep MCP JSON must be compact");
+    let prep_json: Value = serde_json::from_str(prep_text).unwrap();
     assert_eq!(prep_json["rotated_from_input"], true);
     assert_eq!(prep_json["report"]["printable"], true);
+    let best_idx = prep_json["best"]["index"].as_u64().unwrap();
+    assert!(
+        prep_json["top_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["index"].as_u64().unwrap() != best_idx),
+        "best must not be duplicated inside top_candidates"
+    );
     assert_eq!(zip_entry_names(&std::fs::read(&prep_out).unwrap()).len(), 8);
-    assert_png_valid(&std::fs::read(&prep_hm).unwrap());
+    let prep_hm_bytes = std::fs::read(&prep_hm).unwrap();
+    assert_png_valid(&prep_hm_bytes);
+    assert_eq!(prep["result"]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(prep["result"]["content"][1]["type"], "image");
+    assert_eq!(prep["result"]["content"][1]["mimeType"], "image/png");
+    assert_eq!(
+        prep["result"]["content"][1]["data"].as_str().unwrap(),
+        sculta_core::base64_encode(&prep_hm_bytes)
+    );
 
     // 9. print_export (.3mf multi-part + orient: true, and .step)
     let exp_3mf = dir.join("exp.3mf");

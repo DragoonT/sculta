@@ -98,9 +98,9 @@ reg = extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)], 0, 1)
     assert!(MeshInvariants::compute(s2.get_part("rev_pins").unwrap()).watertight);
     assert!(MeshInvariants::compute(s2.get_part("reg").unwrap()).watertight);
 
-    // Safety limits: >512 iterations, step == 0, non-integer bounds
+    // Safety limits: >2048 iterations, step == 0, non-integer bounds
     let mut s_err = Scene::new();
-    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(513)]").unwrap_err();
+    let err_cap = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(2049)]").unwrap_err();
     assert!(err_cap.contains("exceeds limit"), "err={err_cap}");
 
     let err_zero = eval_script(&mut s_err, Dialect::Pipe, "xs = [i for i in range(0, 10, 0)]").unwrap_err();
@@ -500,10 +500,11 @@ fn test_scene_hierarchy_instancing_automatic_dedup_and_gpu_instancing() {
         glb_dedup.len(),
         glb_raw.len()
     );
-    // Round-trip import reconstructs all 48 instances' exact triangle count
+    // Round-trip import reconstructs all 48 instances' exact triangle count (preserving 4-gon side quads)
     let rt = read_glb_bytes(&glb_dedup).expect("round-trip dedup glb");
     let one_tris = s_naive.get_part("bar_0").unwrap().triangulated().faces.len();
-    assert_eq!(rt.faces.len(), one_tris * 48);
+    assert!(rt.faces.iter().any(|f| f.verts.len() == 4));
+    assert_eq!(rt.triangulated().faces.len(), one_tris * 48);
 
     // 2. Layer 2 + Layer 3: 504-instance Pavilion with nested group hierarchy + inst()
     let (mut s, obs) = eval_strict(

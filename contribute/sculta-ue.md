@@ -266,15 +266,15 @@ sculta-ue --mcp
 
 ## 8. Phased Implementation Plan
 
-1. **PR 1 — Tier 1 MVP (`crates/sculta-ue`, standalone CLI + library, `0` core edits):**
+1. **Tier 1 MVP (`crates/sculta-ue`, standalone CLI + library, `0` core edits)**
    - Crate scaffold in `workspace.members` only (excluded from `default-members`, `0` new external crates).
    - `units.rs`, `pivot.rs`, `naming.rs`, `merge.rs`, `uv_box.rs`, `uv_lightmap.rs`, `tangent.rs`, `collision.rs` (`UBX_` AABB + `f64` 3D QuickHull `UCX_`), `lod.rs`, `export_glb.rs`, `export_usda.rs`, `verify.rs`, `manifest.rs`, and unit/integration tests.
-2. **PR 2 — Tier 2 Advanced & Opt-In MCP:**
+2. **Tier 2 Advanced & Opt-In MCP**
    - Concave V-HACD voxel convex decomposition (`--collision decomp`).
    - Procedural linear `COLOR_0` / USD primvar vertex masks (`color_mask.rs`).
    - Modular kit split mode (`--split-parts`), `SOCKET_` helpers, and grid-snap checks.
    - Opt-in `sculta-ue --mcp` server with automated `<= 350 o200k` token-budget test.
-3. **PR 3 (Optional Follow-Up) — CLI Dispatch & Validation Harness:**
+3. **Optional follow-up — CLI Dispatch & Validation Harness**
    - Optional `sculta ue ...` subcommand dispatch in `crates/sculta-cli` (or `--features ue`) once `sculta-ue` is proven.
    - Optional CI fixture validation with Khronos `glTF-Validator` / OpenUSD `usdchecker` and sample UE5 Interchange Python import script.
 

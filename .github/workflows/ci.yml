@@ -24,8 +24,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Run Rust workspace test suite
         run: >
-          cargo test --locked --release
-          -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad
+          cargo test --locked --no-fail-fast --profile ci
+          -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad -p sculta-sheet -p sculta-fem
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
 
   wasm-npm-smoke:
@@ -44,6 +44,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y binaryen
       - name: Build WASM and run npm smoke tests
         run: npm run build:wasm && npm test
+      - name: Check WASM size budget
+        run: python3 scripts/check_budgets.py --wasm wasm/sculta.wasm
 
   local-path-guard:
     name: Local path guard
@@ -62,6 +64,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
       - name: Build release sculta CLI
-        run: cargo build --locked --release -p sculta-cli
+        run: cargo build --locked --release -p sculta-cli -p sculta-mcp
+      - name: Check native binary & MCP schema budgets
+        run: python3 scripts/check_budgets.py --native target/release/sculta --mcp target/release/sculta-mcp
       - name: Verify analytic B-Rep STEP exports with OpenCASCADE
         run: uv run --python 3.12 --with cadquery-ocp python bench/verify_occt_step.py --suite

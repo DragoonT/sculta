@@ -22,10 +22,10 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 ## Features
 
 - **Declarative `Sculta-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`)—zero fragile integer vertex indices.
-- **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
-- **Spatial Constraints, Feature Queries & Deterministic Craftsmanship Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), BVH-accelerated 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `sculta inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `sculta lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
-- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`sculta draw`).
-- **Geometry Import, Decimation & Export:** Pure-Rust `.glb` (glTF 2.0 Y-up geometry, node transforms, and PBR factors — see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)), `.obj`, and `.stl` importers (`load("item.glb")`), topology-preserving QEM mesh decimation (`| decimate(0.5)`), native `.glb` (PBR factors + generated LSCM UVs via `unwrap()`), analytic B-Rep ISO 10303-21 `.step` AP214 (lifts `PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and `TOROIDAL_SURFACE` with exact `LINE`/`CIRCLE`/`ELLIPSE`/C¹ `B_SPLINE_CURVE` edges, verified against OpenCASCADE 8.0, with automatic watertight planar-facet fallback for deformed/imported meshes), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and export-only `.blend` (via optional local Blender bridge; see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and `.3mf`/`.step` carry it, `.glb` is scaled to metres.
+- **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, **2D parametric sketch primitives & planar-arrangement 2D booleans** (`rect2d`, `circle2d`, `ellipse2d`, `slot2d`, `regpoly2d`, `fillet2d`, `chamfer2d`, `offset2d`, `union2d`, `cut2d`, `intersect2d` → `extrude2d`), **C¹ smooth SDF boolean blending** (`smooth_add`, `smooth_cut`, `smooth_intersect` — "fillet any boolean" with guaranteed `WT=ok NM=0 B=0` and material preservation), **topology-preserving mesh healing** (`| repair()` & `sculta convert --repair` welding, T-junction splitting, non-manifold pruning, winding fix & hole capping without destroying sharp CAD edges), Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
+- **Declarative `assert` Spatial & Kinematic Contracts, Feature Queries & Deterministic Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), inline **`assert <expr> [, "msg"]`** contracts (`== != < <= > >=`, auto-rolling back with exact delta diagnostics and CLI exit code `3`), BVH-accelerated 3D `clearance(a, b)`, stateless articulation sweeps (**`swing_clear`**, **`slide_clear`**), **`grounded(part, z=0)`**, **`connected([part])`**, 2D `section(part, z)` / `section_loops` / `section_area`, `volume` / `size_x/y/z`, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `sculta inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `sculta lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
+- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), **diagnostic render modes** (`--mode shaded|section|wire|scale` — mid-plane hatched cutaway, matte clay wireframe overlay, and orthographic ruler ticks + scale bar), plus dimensioned 1200×900 vector SVG technical blueprints (`sculta draw`).
+- **Universal 3D & 2D↔3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import and conversion across **20 formats**: `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl` (binary & ASCII), `.3mf` (OPC ZIP with Store & DEFLATE, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`), `.usda` (OpenUSD ASCII with Xform hierarchy & `metersPerUnit`), `.usdz` (Apple AR / Quick Look 64-byte-aligned uncompressed ZIP), `.dae` (Collada 1.4/1.5), `.amf` (plain XML & ZIP), `.x3d`, `.wrl` (VRML 2.0/97), `.fbx` (pure-Rust Binary v7100–v7700+ & ASCII importer; optional Blender bridge for `.fbx` export & `.blend` import), `.vox` (MagicaVoxel v150 import & voxelizer export via `--voxel-res`), `.dxf` & `.svg` (2D profile → watertight 3D extrusion with hole nesting via `--extrude`, 3D → 2D cross-section cut paths via `--section`, plus 3D `.dxf` `3DFACE` and orthographic `.svg` blueprints), `.sculta` scripts as converter inputs, `.step`/`.stp` (analytic B-Rep AP214 export in core + STEP import/convert via `sculta-cad convert`), `.png` studio previews, and `.blend` via local Blender bridge (see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Includes automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), `--ascii` STL/PLY output, pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and unit-bearing formats carry it automatically (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
 - **Optional Headless Server (`sculta-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p sculta-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `sculta` CLI, `sculta-mcp`, or `sculta` npm/WASM bundle.
 
 ---
@@ -45,6 +45,8 @@ EOF
 ```
 
 ### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
+
+Requires Rust 1.82+ (for `mise` users, run `mise trust && mise install` first):
 
 ```bash
 git clone https://github.com/wrong-nebula/sculta.git
@@ -90,7 +92,7 @@ Sculta is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**,
   Run `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/docs/agent-setup.md`, read all of it, and set up Sculta for me.
   ```
 - **Agent setup runbook:** [`docs/agent-setup.md`](docs/agent-setup.md)
-- **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
+- **LLM Agent Skill:** [`skills/sculta/SKILL.md`](skills/sculta/SKILL.md) (`npx skills add wrong-nebula/sculta`)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Export an assembly:** [Keep two named parts in one GLB with the CLI or MCP](AGENTS.md#export-two-named-parts-in-one-glb).
@@ -98,9 +100,9 @@ Sculta is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**,
 
 ### Cross-engine goal planner
 
-Use a single Sculta producer for a CAD export, or pass its mesh directly to a renderer. Conditioning and animation are available when a goal calls for them. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md)
+Use a single Sculta producer for a CAD export, or pass its mesh directly to a conditioner or renderer. The standalone [Goal Planner (`wrong-nebula/planner`)](https://github.com/wrong-nebula/planner) works backward from requested outputs across all six engines with parallel waves, persistent MCP worker pools, and early-cutoff SHA-256 caching. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md)
 
-Available engines include Sculta for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
+Available engines include [Clipen](https://github.com/wrong-nebula/clipen) for 2D vector CAD, Sculta for 3D geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for pure-quad retopology, UV/PBR baking, mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md#rootcause-environments) for procedural terrain and flora.
 
 ### MCP Server Setup (`sculta-mcp` / `npx -p sculta-3d sculta-mcp`)
 
@@ -111,19 +113,24 @@ Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
     }
   }
 }
 ```
+> `--root` (repeatable, or `SCULTA_MCP_ROOT`) confines `eval.out`, `export`, and `load()` to your project folder — recommended whenever an agent reads untrusted content.
 
 Or invoke directly from any shell-capable agent:
 ```bash
 sculta spec                                                # ~485-token language reference
 sculta eval --strict --critique --out out.glb script.sculta # transactional eval + 0-tok clean critique
-sculta inspect part.stl                                    # invariants + compiled CAD facts (planes, bores, wall thickness)
+sculta inspect part.usdz                                   # invariants + compiled CAD facts (17 mesh/2D formats)
+sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png # universal 20-format converter (units, Y/Z-up, 2D↔3D, voxel)
+sculta convert logo.svg --extrude 5 -o sign.3mf            # 2D SVG/DXF → watertight 3D extrusion (with holes)
+sculta-cad convert part.step -o part.glb,part.usdz,cut.dxf --section 0 # STEP AP214 → any format or 2D cut path
 sculta lint --json script.sculta                            # Layer A geometric lint + contact graph
-sculta render --out preview.png script.sculta               # 4-view studio PNG (~2.8 ms, zero GPU)
+sculta render --mode section --out cutaway.png script.sculta # diagnostic modes: shaded|section|wire|scale
+sculta spec --topic stdlib                                  # lazy mechanical macro catalog (0 base-schema tokens)
 sculta draw --out blueprint.svg script.sculta               # dimensioned vector engineering blueprint
 ```
 
@@ -143,6 +150,38 @@ HTTP binary responses and the JavaScript one-shot helpers `exportMesh`,
 Request HTTP `format=json` to read the warning. In JavaScript, review the
 observation from `session.eval(code, { strict: false })` before calling
 `session.exportBytes(...)` or `session.exportSceneBytes(...)`.
+
+---
+
+## Universal 3D & 2D↔3D Converter (`sculta convert` & `sculta-cad convert`)
+
+Sculta doubles as a **pure-Rust, zero-new-dependency universal 3D & 2D↔3D converter** across **20 formats** with automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), multi-part scene & group preservation (`--merge` to combine), topology-preserving mesh healing (`--repair`), ASCII/binary selection (`--ascii`/`--binary`), single-pass multi-output (`-o a,b,c`), and automatic parent-directory creation.
+
+| Category | Formats | Notes |
+|---|---|---|
+| **Web, Engines & Apple AR** | `.glb`, `.gltf`, `.usda`, `.usdz`, `.x3d`, `.wrl` | PBR materials, node/Xform hierarchies, 64-byte-aligned uncompressed Apple USDZ |
+| **3D Printing & Meshes** | `.3mf`, `.stl`, `.obj`, `.ply`, `.off`, `.amf` | Multi-object OPC ZIP `.3mf`, binary/ASCII `.stl` & `.ply`, plain/ZIP `.amf` |
+| **DCC & Voxels** | `.fbx`, `.dae`, `.vox`, `.blend` | Pure-Rust Binary (v7100–7700+, zlib, `PreRotation`, materials) & ASCII `.fbx` import; Collada 1.4/1.5; full-color MagicaVoxel `.vox` (`--voxel-res 4..=128`); optional local Blender bridge (`BLENDER_BIN`) for `.blend` ↔ `.fbx` |
+| **CAD, 2D Vector & Previews** | `.step`/`.stp`, `.dxf`, `.svg`, `.png`, `.sculta` | Analytic B-Rep `.step` export + `sculta-cad convert` STEP import; 2D `.dxf` (with bulge arcs) & `.svg` (with `A`/`S`/`T` & `<g transform>`) → watertight 3D extrusion (`--extrude`); 3D → 2D cross-sections (`--section <z>`); 3D `.dxf` `3DFACE`, `.svg` blueprints & `.png` studio renders |
+
+```bash
+# Multi-output single pass (convert once to web, Apple AR, CAD, and studio PNG)
+sculta convert model.fbx -o web/model.glb,ar/model.usdz,cad/model.step,preview.png
+
+# Unit + axis conversion with ASCII STL/PLY output
+sculta convert --from-unit in --to-unit mm --from-up y --ascii part.obj part_mm.stl
+
+# 2D SVG / DXF profile -> watertight 3D solid (automatic hole nesting)
+sculta convert logo.svg --extrude 5 -o sign.3mf,sign.glb
+
+# 3D CAD STEP AP214 -> any format + 2D laser/CNC DXF cross-section at Z=0
+sculta-cad convert flange.step -o flange.glb,flange.usdz,cut_z0.dxf --section 0
+
+# Convert a Sculta-Pipe script or voxelize any mesh into full-color MagicaVoxel .vox
+sculta convert part.sculta -o part.usdz,part.vox --voxel-res 48
+```
+
+See the full [CLI reference](docs/reference/cli.md#convert) and [format matrix](docs/reference/language-and-formats.md#export-and-import-formats).
 
 ---
 
@@ -171,6 +210,25 @@ To place a preview over another image, use
 `transparent` writes an RGBA PNG. Setting `labels` to `false` centres the model
 and removes view names and quad dividers. Both options work independently
 on a single part or the full scene (`scene: true`).
+
+### Native Binaries (Linux, macOS, Windows)
+
+Starting with v0.4.7, the installers verify the archive’s SHA-256 checksum and install `sculta` and `sculta-mcp` without Rust or Node.
+
+```bash
+# Linux (x86_64/aarch64, static musl) and macOS (Apple Silicon/Intel) → ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows x64 → %LOCALAPPDATA%\sculta\bin
+irm https://raw.githubusercontent.com/wrong-nebula/sculta/main/scripts/install.ps1 | iex
+```
+
+Or download the archive yourself from [Releases](https://github.com/wrong-nebula/sculta/releases/latest): `sculta-linux-{x86_64,aarch64}-musl.tar.gz`, `sculta-macos-{aarch64,x86_64}.tar.gz`, `sculta-windows-x86_64.zip` (plus matching `sculta-server-*` archives).
+
+> [!WARNING]
+> **Official downloads only:** Sculta is distributed **exclusively** via [GitHub Releases (`wrong-nebula/sculta`)](https://github.com/wrong-nebula/sculta/releases), [`sculta-3d` on npm](https://www.npmjs.com/package/sculta-3d), and building from this repository. Unofficial third-party download sites (such as `sculta.cc`) are **not affiliated** with Sculta — do not run executables from them. Always verify archive SHA-256 checksums against GitHub Releases. See [`SECURITY.md`](SECURITY.md) for security reporting and verification details.
 
 ---
 
@@ -214,7 +272,7 @@ const engine = await loadSculta(fetch("/sculta.wasm"));
 
 ### No-Network Sandboxes (ChatGPT VM & AWS Lambda Python)
 
-GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`sculta` CLI and `sculta-server`) plus a single-file offline kit (`sculta-sandbox-linux-x86_64.zip` containing `sculta`, [`sandbox/sculta.py`](sandbox/sculta.py), and `SKILL.md`). `sandbox/sculta.py` automatically copies the binary to `/tmp/sculta` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
+GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`sculta` CLI, `sculta-mcp`, and `sculta-server`) plus a single-file offline kit (`sculta-sandbox-linux-x86_64.zip` containing `sculta`, [`sandbox/sculta.py`](sandbox/sculta.py), and `SKILL.md`). `sandbox/sculta.py` automatically copies the binary to `/tmp/sculta` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
 
 ```python
 import sys, zipfile
@@ -319,9 +377,9 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 
 ## Contributing & Roadmap
 
-Contributions are welcome! Start here:
+**Sculta accepts contributions through [GitHub Issues](https://github.com/wrong-nebula/sculta/issues) only.** We welcome bug reports, reproducible examples, feature requests, and design proposals. Pull requests are disabled. Maintainers implement changes.
 
-- **Contributor Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test commands, crate layout, non-negotiable binary/token/manifold budgets, and design-review process.
+- **[Contributor guide](CONTRIBUTING.md)** — what to include in an issue, how to build and test Sculta, and the constraints that guide development.
 - **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — what works today, planned core improvements, opt-in zero-bloat addons, and companion-app boundaries.
 - **Blueprints & RFCs:** [`contribute/`](contribute/README.md) — detailed specs for [`sculta-print`](contribute/sculta-print.md) (3D printing DFM & multi-color `.3mf`), [`sculta-ue`](contribute/sculta-ue.md) (UE5 / OpenUSD), [`craftsmanship`](contribute/craftsmanship.md), and [`retopo`](contribute/retopo.md).
 

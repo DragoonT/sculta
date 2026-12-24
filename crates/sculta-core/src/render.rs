@@ -5,6 +5,7 @@
 //! overlays, and a zero-dependency pure-Rust PNG encoder (for VLM visual inspection without
 //! needing a GPU, X11/Wayland, or Blender).
 
+use crate::sorting::SharedSort as _;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::simd::F32x4;
@@ -1978,6 +1979,9 @@ impl Framebuffer {
                     alpha_dirty_ready = true;
                 } else {
                     if self.alpha.len() != z_len {
+                        // Clear any prior-resolution alpha bytes before resizing so
+                        // `alpha_dirty_ready = true` never leaks stale non-zero alpha.
+                        self.alpha.clear();
                         self.alpha.resize(z_len, 0);
                         alpha_dirty_ready = true;
                     } else if !full_vp_coverage {
@@ -2306,6 +2310,58 @@ impl Framebuffer {
         self.rgb[idx + 2] = b;
         if !self.alpha.is_empty() {
             self.alpha[idx / 3] = 255;
+        }
+    }
+
+    fn raster_tri_hatched(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        base_color: [u8; 3],
+        hatch_color: [u8; 3],
+        vp: (i32, i32, i32, i32),
+    ) {
+        let (p0, p1, p2, _) = order_verts(p0, p1, p2);
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        let abs_area = area.abs();
+        if abs_area < 1e-4 {
+            return;
+        }
+        let Some((x0, x1, y0, y1)) = clip_tri_bbox(p0, p1, p2, vp) else {
+            return;
+        };
+        let basis = TriBasis::new(p0, p1, p2, area, abs_area, x0, x1, y0, y1);
+        let Some(mut coverage) = WideCoverage::new(p0, p1, p2, basis.y0) else {
+            return;
+        };
+        let x0u = basis.x0 as usize;
+        let mut z_row = basis.z_row;
+        let mut wrote = false;
+        for y in basis.y0..=basis.y1 {
+            if let Some((sx0, sx1)) = coverage.next_span(basis.x0, basis.x1) {
+                let row = y as usize * self.w;
+                let mut z = z_row + (sx0 - x0u) as f32 * basis.dz_dx;
+                for x in sx0..=sx1 {
+                    let pi = row + x;
+                    if z < self.zbuf[pi] {
+                        self.zbuf[pi] = z;
+                        wrote = true;
+                        let col = if (x as i32 + y).rem_euclid(7) < 2 {
+                            hatch_color
+                        } else {
+                            base_color
+                        };
+                        let ci = pi * 3;
+                        self.rgb[ci..ci + 3].copy_from_slice(&col);
+                    }
+                    z += basis.dz_dx;
+                }
+            }
+            z_row += basis.dz_dy;
+        }
+        if wrote {
+            self.bump_write_epoch();
         }
     }
 
@@ -3446,28 +3502,54 @@ impl Framebuffer {
         }
     }
 
+    fn glyph_3x5(ch: u8) -> [u8; 5] {
+        match ch.to_ascii_uppercase() {
+            b'-' => [0, 0, 0b111, 0, 0],
+            b'+' => [0, 0b010, 0b111, 0b010, 0],
+            b'.' => [0, 0, 0, 0, 0b010],
+            b':' => [0, 0b010, 0, 0b010, 0],
+            b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+            b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+            b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+            b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+            b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+            b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+            b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+            b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+            b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+            b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+            b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+            b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+            b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+            b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+            b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+            b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+            b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+            b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+            b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+            b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+            b'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
+            b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
+            b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+            b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+            b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+            b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+            b'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+            b'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+            b'W' => [0b101, 0b101, 0b101, 0b111, 0b101],
+            b'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+            b'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+            b'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+            _ => [0; 5],
+        }
+    }
+
     fn draw_label(&mut self, mut x: i32, y: i32, text: &str) {
         for ch in text.bytes() {
-            let glyph: [u8; 5] = match ch {
-                b'-' => [0, 0, 0b111, 0, 0],
-                b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-                b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-                b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
-                b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-                b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-                b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
-                b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-                b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-                b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
-                b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-                b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
-                b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-                b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
-                b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
-                b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
-                b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-                _ => [0; 5],
-            };
+            let glyph = Self::glyph_3x5(ch);
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..3 {
                     if (bits >> (2 - col)) & 1 != 0 {
@@ -3480,6 +3562,42 @@ impl Framebuffer {
                 }
             }
             x += 8;
+        }
+    }
+
+    fn draw_label_small(&mut self, mut x: i32, y: i32, text: &str, color: [u8; 3]) {
+        for ch in text.bytes() {
+            let glyph = Self::glyph_3x5(ch);
+            for (row, &bits) in glyph.iter().enumerate() {
+                for col in 0..3 {
+                    if (bits >> (2 - col)) & 1 != 0 {
+                        self.set_px(x + col, y + row as i32, color[0], color[1], color[2]);
+                    }
+                }
+            }
+            x += 4;
+        }
+    }
+
+    fn draw_hline(&mut self, x0: i32, x1: i32, y: i32, color: [u8; 3], vp: (i32, i32, i32, i32)) {
+        if y < vp.1 || y >= vp.3 {
+            return;
+        }
+        let a = x0.min(x1).max(vp.0);
+        let b = x0.max(x1).min(vp.2 - 1);
+        for x in a..=b {
+            self.set_px(x, y, color[0], color[1], color[2]);
+        }
+    }
+
+    fn draw_vline(&mut self, x: i32, y0: i32, y1: i32, color: [u8; 3], vp: (i32, i32, i32, i32)) {
+        if x < vp.0 || x >= vp.2 {
+            return;
+        }
+        let a = y0.min(y1).max(vp.1);
+        let b = y0.max(y1).min(vp.3 - 1);
+        for y in a..=b {
+            self.set_px(x, y, color[0], color[1], color[2]);
         }
     }
 }
@@ -3597,8 +3715,13 @@ mod look_at_camera_tests {
             mesh.append_mesh(&part);
         }
         assert_uniform_overlap(&mesh);
-        let bytes = crate::export::write_glb_bytes(&mesh, true).unwrap();
-        let reloaded = crate::import::read_glb_bytes(&bytes).unwrap();
+        let quad_bytes = crate::export::write_glb_bytes(&mesh, true).unwrap();
+        let reloaded_quads = crate::import::read_glb_bytes(&quad_bytes).unwrap();
+        assert!(reloaded_quads.faces.iter().all(|f| f.verts.len() == 4));
+        assert_uniform_overlap(&reloaded_quads);
+
+        let tri_bytes = crate::export::write_glb_bytes(&mesh.triangulated(), true).unwrap();
+        let reloaded = crate::import::read_glb_bytes(&tri_bytes).unwrap();
         assert!(reloaded.faces.iter().all(|f| f.verts.len() == 3));
         assert_uniform_overlap(&reloaded);
     }
@@ -3820,6 +3943,52 @@ mod look_at_camera_tests {
     }
 }
 
+/// Diagnostic render mode for headless studio PNG previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Default studio-shaded exterior with PBR base colors, sharp feature edges, and SSAO.
+    #[default]
+    Shaded,
+    /// Mid-plane cutaway exposing internal walls, blind holes, and clearances with a hatched
+    /// cross-section cap.
+    Section,
+    /// Neutral clay shading with every mesh polygon edge overlaid in dark ink to inspect
+    /// tessellation density and bevel topology.
+    Wire,
+    /// Shaded view with orthographic axis ruler ticks, faint background grid, and a calibrated
+    /// scale bar + bounding-box dimension readout.
+    Scale,
+}
+
+impl RenderMode {
+    /// Parse a CLI/MCP render mode name (`shaded`, `section`, `wire`, `scale`).
+    ///
+    /// # Errors
+    /// Returns an error string on unrecognized names.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shaded" | "default" | "studio" => Ok(Self::Shaded),
+            "section" | "cutaway" | "cross" => Ok(Self::Section),
+            "wire" | "wireframe" | "clay" => Ok(Self::Wire),
+            "scale" | "ruler" | "dim" | "dimensioned" => Ok(Self::Scale),
+            other => Err(format!(
+                "unknown render mode '{other}' (expected shaded|section|wire|scale)"
+            )),
+        }
+    }
+
+    /// Canonical lowercase mode name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shaded => "shaded",
+            Self::Section => "section",
+            Self::Wire => "wire",
+            Self::Scale => "scale",
+        }
+    }
+}
+
 /// Named preview settings. Defaults preserve the labelled RGB studio view.
 #[derive(Clone, Copy, Default)]
 pub struct PreviewOptions {
@@ -3827,6 +3996,14 @@ pub struct PreviewOptions {
     pub transparent: bool,
     /// Omit view names and quad dividers, and centre each view.
     pub hide_labels: bool,
+    /// Visual diagnostic mode (`Shaded`, `Section`, `Wire`, or `Scale`).
+    pub mode: RenderMode,
+    /// Optional unit symbol (`"mm"`, `"m"`, `"in"`, ...) shown on `RenderMode::Scale` labels.
+    pub unit_label: Option<&'static str>,
+    /// Opt-in 2x supersampled antialiasing (renders geometry at 2x and box-downsamples; #788).
+    pub aa: bool,
+    /// Optional explicit dihedral crease-angle threshold in degrees for feature-edge lines (#788).
+    pub crease_angle_deg: Option<f64>,
 }
 
 /// Available preview codecs. Explicit PNG entry points always remain lossless.
@@ -3934,7 +4111,7 @@ impl PreviewTopology {
             }
             data.ends.push(data.triangles.len() as u32);
         }
-        data.edges = sharp_edges(mesh.verts.len(), runs, &data.face_normals, mesh.smooth_angle_deg);
+        data.edges = sharp_edges(mesh, runs, &data.face_normals, RenderMode::Shaded, None);
         data.edges.shrink_to_fit();
         data
     }
@@ -4066,22 +4243,64 @@ fn for_each_edge_run(
 }
 
 fn sharp_edges(
-    nv: usize,
+    mesh: &PolyMesh,
     edge_runs: Vec<(u64, u32)>,
     face_normals: &[Vec3],
-    angle: Option<f64>,
+    mode: RenderMode,
+    crease_angle_deg: Option<f64>,
 ) -> Vec<(usize, usize)> {
-    // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
-    let edge_angle_deg = angle.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
-    let cos_thresh = edge_angle_deg.to_radians().cos();
+    // Collect crisp feature edges in world space (respecting per-part smooth_spans, explicit
+    // smooth(angle=), and PreviewOptions.crease_angle_deg) so symmetric corners render identically
+    // (#788). On default auto-smooth (35 deg), use 25 deg between distinct/planar faces (so 31.4 deg
+    // chamfer miters stay crisp across all corners) while keeping 35 deg on faces sharing the same
+    // curved analytic surface (so 12-16 seg cylinders/spheres stay smooth).
+    let default_smooth = crate::mesh::DEFAULT_SMOOTH_ANGLE_DEG;
+    let has_smooth_spans = !mesh.smooth_spans().is_empty();
+    let cos_for = |smooth_opt: Option<f64>, same_curved_surface: bool| -> f64 {
+        let explicit = crease_angle_deg.or_else(|| {
+            smooth_opt.filter(|a| (*a - default_smooth).abs() > 1e-6)
+        });
+        let deg = match explicit {
+            Some(a) => a.clamp(0.0, 180.0),
+            None if same_curved_surface => default_smooth,
+            None => 25.0,
+        };
+        deg.to_radians().cos()
+    };
+    let global_planar_cos = cos_for(mesh.smooth_angle_deg, false);
+    let global_curved_cos = cos_for(mesh.smooth_angle_deg, true);
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
-    for_each_edge_run(nv, edge_runs, |lo, hi, fis| {
-        let is_sharp = if fis.len() != 2 {
+    for_each_edge_run(mesh.verts.len(), edge_runs, |lo, hi, fis| {
+        let is_sharp = if mode == RenderMode::Wire || fis.len() != 2 {
             true
         } else {
-            let n0 = face_normals[fis[0] as usize];
-            let n1 = face_normals[fis[1] as usize];
-            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
+            let f0 = fis[0] as usize;
+            let f1 = fis[1] as usize;
+            let n0 = face_normals[f0];
+            let n1 = face_normals[f1];
+            if n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 {
+                let same_curved_surface = match (mesh.faces[f0].surface, mesh.faces[f1].surface) {
+                    (Some(s0), Some(s1)) if s0.id == s1.id => mesh
+                        .surfaces
+                        .get(s0.id as usize)
+                        .is_some_and(|s| {
+                            !matches!(s, crate::analytic::AnalyticSurface::Plane { .. })
+                        }),
+                    _ => false,
+                };
+                let thresh = if has_smooth_spans {
+                    let c0 = cos_for(mesh.face_smooth_policy(f0).0, same_curved_surface);
+                    let c1 = cos_for(mesh.face_smooth_policy(f1).0, same_curved_surface);
+                    c0.max(c1)
+                } else if same_curved_surface {
+                    global_curved_cos
+                } else {
+                    global_planar_cos
+                };
+                n0.dot(n1) < thresh
+            } else {
+                false
+            }
         };
         if is_sharp {
             feature_edges.push((lo, hi));
@@ -4094,6 +4313,7 @@ const TRI_SMOOTH: u32 = 1 << 0;
 const TRI_DOUBLE_SIDED: u32 = 1 << 1;
 const TRI_TRANSLUCENT: u32 = 1 << 2;
 const TRI_UNIFORM_BASE: u32 = 1 << 3;
+const TRI_SECTION_CAP: u32 = 1 << 4;
 
 // Hot per-triangle geometry streamed during culling and rejection (40 bytes).
 #[derive(Clone, Copy)]
@@ -4122,6 +4342,11 @@ impl TriGeom {
     #[inline(always)]
     fn uniform_base(self) -> bool {
         (self.flags & TRI_UNIFORM_BASE) != 0
+    }
+
+    #[inline(always)]
+    fn is_section_cap(self) -> bool {
+        (self.flags & TRI_SECTION_CAP) != 0
     }
 }
 
@@ -4173,7 +4398,7 @@ impl DrawList {
         default_material: Option<&crate::mesh::Material>,
     ) -> Self {
         let mut out = Self::default();
-        out.prepare_into(part, default_material);
+        out.prepare_into(part, default_material, RenderMode::Shaded, None, true);
         out
     }
 
@@ -4181,9 +4406,14 @@ impl DrawList {
         &mut self,
         part: &PreviewPart<'_>,
         default_material: Option<&crate::mesh::Material>,
+        mode: RenderMode,
+        crease_angle_deg: Option<f64>,
+        use_cached_topology: bool,
     ) {
         let mesh = part.mesh;
-        let topology = part.topology.as_deref();
+        let topology = use_cached_topology
+            .then_some(part.topology.as_deref())
+            .flatten();
         let count = topology.map_or(mesh.faces.len() * 2, |data| data.triangles.len());
         self.geoms.clear();
         self.shades.clear();
@@ -4203,7 +4433,7 @@ impl DrawList {
         let computed;
         let corner_normals = if let Some(normals) = &part.normals {
             Some(normals.as_ref())
-        } else if mesh.smooth_angle_deg.is_some() {
+        } else if mesh.has_any_smooth() {
             computed = mesh.compute_corner_normals_flat().0;
             Some(computed.as_slice())
         } else {
@@ -4213,7 +4443,9 @@ impl DrawList {
         // Fast bare-opaque cached-topology specialization: skips per-face material lookup,
         // color-channel checks, and closure dispatch on default-shaded multi-part scenes.
         if let (Some(data), Some(all_cn)) = (topology, corner_normals) {
-            if mesh.materials.is_empty()
+            if mode != RenderMode::Wire
+                && mode != RenderMode::Section
+                && mesh.materials.is_empty()
                 && default_material.is_none()
                 && mesh.faces.iter().all(|f| f.colors.is_empty())
             {
@@ -4276,8 +4508,11 @@ impl DrawList {
                 n
             };
             let material = mesh.materials.get(f.mat_id as usize).or(default_material);
+            let is_section_cap = mode == RenderMode::Section && f.has_tag("bisect_cap");
             let (base_rgb, emissive_rgb, mut alpha, double_sided) =
-                if let Some(mat) = material {
+                if mode == RenderMode::Wire {
+                    ([0.84, 0.85, 0.87], [0.0, 0.0, 0.0], 1.0, false)
+                } else if let Some(mat) = material {
                     let raw_a = mat.color[3].clamp(0.0, 1.0);
                     let trans = mat.transmission.clamp(0.0, 1.0);
                     // Show transmissive glass/water as translucent in the software preview too.
@@ -4296,8 +4531,9 @@ impl DrawList {
                 } else {
                     ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
                 };
-            let has_mat = material.is_some();
-            let has_colors = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+            let has_mat = mode != RenderMode::Wire && material.is_some();
+            let has_colors =
+                mode != RenderMode::Wire && !f.colors.is_empty() && f.colors.len() == f.verts.len();
             if has_colors {
                 let inv_n = 1.0 / (f.colors.len() as f32);
                 let avg_a = f.colors.iter().map(|c| c[3].clamp(0.0, 1.0) * inv_n).sum::<f32>();
@@ -4331,7 +4567,8 @@ impl DrawList {
                 translucent_faces.push(fi);
             }
             let base_flags = (if double_sided { TRI_DOUBLE_SIDED } else { 0 })
-                | (if is_trans { TRI_TRANSLUCENT } else { 0 });
+                | (if is_trans { TRI_TRANSLUCENT } else { 0 })
+                | (if is_section_cap { TRI_SECTION_CAP } else { 0 });
             // Keep the original corner index for each attribute, even when a vertex is reused.
             if has_colors || corner_normals.is_some() {
                 let normals = corner_normals.as_ref().map(|all| &all[first..corner_start]);
@@ -4391,7 +4628,7 @@ impl DrawList {
             // Cached edges are borrowed directly at draw time.
             Vec::new()
         } else {
-            sharp_edges(mesh.verts.len(), edge_runs, face_normals, mesh.smooth_angle_deg)
+            sharp_edges(mesh, edge_runs, face_normals, mode, crease_angle_deg)
         };
     }
 }
@@ -4699,7 +4936,7 @@ mod quad_pool {
                     fb.raster_tri_lazy(p0, p1, p2, local_vp, || {
                         let s = &shades[ti];
                         let n = g.face_n * flip;
-                        let ndotk = n.dot(key_dir).abs();
+                        let ndotk = n.dot(key_dir).max(0.0);
                         let ndotf = n.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * n.z;
                         let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
@@ -4713,7 +4950,7 @@ mod quad_pool {
                     fb.raster_tri_gouraud_lazy(None, p0, p1, p2, local_vp, |rot| {
                         let s = &shades[ti];
                         let n = g.face_n * flip;
-                        let ndotk = n.dot(key_dir).abs();
+                        let ndotk = n.dot(key_dir).max(0.0);
                         let ndotf = n.dot(fill_dir).max(0.0);
                         let hemi = 0.5 + 0.5 * n.z;
                         let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
@@ -4753,7 +4990,11 @@ mod quad_pool {
 
         let max_dim = job.width.max(job.height);
         for (part, (base, draws)) in job.parts.iter().zip(job.batches) {
-            let edges = part.topology.as_ref().map_or(&draws.feature_edges, |data| &data.edges);
+            let edges = part
+                .topology
+                .as_ref()
+                .filter(|_| job.options.crease_angle_deg.is_none())
+                .map_or(&draws.feature_edges, |data| &data.edges);
             let projected = &proj_verts[*base..];
             for &(a, b) in edges {
                 fb.draw_line_z_offset(
@@ -4976,11 +5217,14 @@ fn render_framebuffer(
             });
         }
     }
+    let use_part_cache = options.mode != RenderMode::Wire
+        && options.mode != RenderMode::Section
+        && options.crease_angle_deg.is_none();
     let mut uncached_parts: Vec<usize> = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let mut uncached_faces = 0usize;
     for (pi, part) in parts.iter().enumerate() {
-        if part.commands.is_none() {
+        if !use_part_cache || part.commands.is_none() {
             uncached_parts.push(pi);
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -5011,7 +5255,13 @@ fn render_framebuffer(
             let (s2, s3) = s23.split_at_mut(q3 - q2);
             let run_slice = |out: &mut [DrawList], idxs: &[usize]| {
                 for (dl, &pi) in out.iter_mut().zip(idxs) {
-                    dl.prepare_into(&parts[pi], def_mat);
+                    dl.prepare_into(
+                        &parts[pi],
+                        def_mat,
+                        options.mode,
+                        options.crease_angle_deg,
+                        use_part_cache,
+                    );
                 }
             };
             crate::boolean::csg_worker::join4(
@@ -5028,7 +5278,13 @@ fn render_framebuffer(
         let ran_par = false;
         if !ran_par {
             for (dl, &pi) in scratch_guard.0.iter_mut().zip(&uncached_parts) {
-                dl.prepare_into(&parts[pi], def_mat);
+                dl.prepare_into(
+                    &parts[pi],
+                    def_mat,
+                    options.mode,
+                    options.crease_angle_deg,
+                    use_part_cache,
+                );
             }
         }
     }
@@ -5037,8 +5293,10 @@ fn render_framebuffer(
     let mut scratch_idx = 0usize;
     for part in parts {
         let draws: &DrawList = match &part.commands {
-            Some(cache) => cache.draws.get_or_init(|| DrawList::prepare(part, default_material.as_ref())),
-            None => {
+            Some(cache) if use_part_cache => {
+                cache.draws.get_or_init(|| DrawList::prepare(part, default_material.as_ref()))
+            }
+            _ => {
                 let dl = &scratch_guard.0[scratch_idx];
                 scratch_idx += 1;
                 dl
@@ -5058,6 +5316,13 @@ fn render_framebuffer(
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
+        let ss = if options.aa && frame.is_none() && width <= 2048 && height <= 2048 {
+            2usize
+        } else {
+            1usize
+        };
+        let rw = width * ss;
+        let rh = height * ss;
         let skip_bg = options.transparent && matches!(format, PreviewFormat::Png);
         let full_vp_coverage = (views.len() == 1
             && views[0].2 == (0, 0, width as i32, height as i32))
@@ -5072,7 +5337,9 @@ fn render_framebuffer(
             });
 
         #[cfg(not(target_arch = "wasm32"))]
-        let rendered_parallel = full_vp_coverage
+        let rendered_parallel = ss == 1
+            && options.mode == RenderMode::Shaded
+            && full_vp_coverage
             && views.len() == 4
             && frame.is_none()
             && translucent_faces.is_empty()
@@ -5094,243 +5361,398 @@ fn render_framebuffer(
         let rendered_parallel = false;
 
         if !rendered_parallel {
+            struct OrthoScaleMetrics {
+                u_min: f64,
+                u_max: f64,
+                v_min: f64,
+                v_max: f64,
+                u_mid: f64,
+                v_mid: f64,
+                cx: f64,
+                cy: f64,
+                scale: f64,
+            }
+            struct DeferredOverlay<'a> {
+                label: &'a str,
+                vp: (i32, i32, i32, i32),
+                metrics: Option<OrthoScaleMetrics>,
+            }
             let mut proj_verts = vec![[0.0; 3]; vertex_count];
             let mut projected_parts = Vec::new();
             let alpha_dirty_ready =
-                fb.reset_for_frame(width, height, !skip_bg, options.transparent, full_vp_coverage);
+                fb.reset_for_frame(rw, rh, !skip_bg, options.transparent, full_vp_coverage);
             fb.row_bounds_quad = views.len() > 1;
+            let mesh_size = projection::world_extents(parts);
+            let mut deferred_overlays: Vec<DeferredOverlay<'_>> = Vec::with_capacity(views.len());
 
-            for (label, cam, vp) in views {
-            let ssao_vp = if let Some(frame) = frame {
-                for (dst, &p) in proj_verts.iter_mut().zip(vertices()) {
-                    let [x, y, d] = frame.project(p);
-                    *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
-                }
-                *vp
-            } else {
-                let vpw = (vp.2 - vp.0) as f64;
-                let vph = (vp.3 - vp.1) as f64;
-                let cached = projection::collect(parts, label, cam, &mut projected_parts);
-                let (u_min, u_max, v_min, v_max, d_min, d_max) = match cached {
-                    Some(b) => (b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z),
-                    None => project_view_bounds(vertices(), cam),
-                };
-                let u_mid = 0.5 * (u_min + u_max);
-                let v_mid = 0.5 * (v_min + v_max);
-                let u_span = (u_max - u_min).max(1e-4);
-                let v_span = (v_max - v_min).max(1e-4);
-                let d_span = (d_max - d_min).max(1e-4);
-                let inv_d_span = 1.0 / d_span;
-                let label_pad = if options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
-                let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
-                let cx = vp.0 as f64 + 0.5 * vpw;
-                let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
-
-                let screen = |u: f64, v: f64, depth: f64| {
-                    let sx = cx + (u - u_mid) * scale;
-                    let sy = cy - (v - v_mid) * scale;
-                    let sz = (depth - d_min) * inv_d_span;
-                    [sx as f32, sy as f32, sz as f32]
-                };
-                if cached.is_some() {
-                    let mut remaining = proj_verts.as_mut_slice();
-                    for &points in &projected_parts {
-                        let (out, rest) = remaining.split_at_mut(points.len());
-                        for (dst, p) in out.iter_mut().zip(points) {
-                            *dst = screen(p.x, p.y, p.z);
-                        }
-                        remaining = rest;
-                    }
-                    debug_assert!(remaining.is_empty());
-                } else {
+            for (label, cam, orig_vp) in views {
+                let ssi = ss as i32;
+                let vp = (
+                    orig_vp.0 * ssi,
+                    orig_vp.1 * ssi,
+                    orig_vp.2 * ssi,
+                    orig_vp.3 * ssi,
+                );
+                let mut ortho_metrics: Option<OrthoScaleMetrics> = None;
+                let ssao_vp = if let Some(frame) = frame {
                     for (dst, &p) in proj_verts.iter_mut().zip(vertices()) {
-                        *dst = screen(p.dot(cam.right), p.dot(cam.up), p.dot(cam.fwd));
+                        let [x, y, d] = frame.project(p);
+                        *dst = [x as f32, y as f32, frame.buffer_depth(d) as f32];
+                    }
+                    vp
+                } else {
+                    let ssf = ss as f64;
+                    let vpw1 = (orig_vp.2 - orig_vp.0) as f64;
+                    let vph1 = (orig_vp.3 - orig_vp.1) as f64;
+                    let cached = projection::collect(parts, label, cam, &mut projected_parts);
+                    let (u_min, u_max, v_min, v_max, d_min, d_max) = match cached {
+                        Some(b) => (b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z),
+                        None => project_view_bounds(vertices(), cam),
+                    };
+                    let u_mid = 0.5 * (u_min + u_max);
+                    let v_mid = 0.5 * (v_min + v_max);
+                    let u_span = (u_max - u_min).max(1e-4);
+                    let v_span = (v_max - v_min).max(1e-4);
+                    let d_span = (d_max - d_min).max(1e-4);
+                    let inv_d_span = 1.0 / d_span;
+                    let label_pad1 = if options.hide_labels { 0.0 } else { 22.0f64.min(vph1 * 0.12) };
+                    let (left_pad1, bot_pad1, fill_frac) = if options.mode == RenderMode::Scale {
+                        (22.0f64.min(vpw1 * 0.12), 18.0f64.min(vph1 * 0.10), 0.78)
+                    } else {
+                        (0.0, 0.0, 0.86)
+                    };
+                    let scale1 = (fill_frac * (vpw1 - left_pad1) / u_span)
+                        .min(fill_frac * (vph1 - label_pad1 - bot_pad1) / v_span);
+                    let cx1 = orig_vp.0 as f64 + left_pad1 + 0.5 * (vpw1 - left_pad1);
+                    let cy1 = orig_vp.1 as f64 + label_pad1 + 0.5 * (vph1 - label_pad1 - bot_pad1);
+                    ortho_metrics = Some(OrthoScaleMetrics {
+                        u_min,
+                        u_max,
+                        v_min,
+                        v_max,
+                        u_mid,
+                        v_mid,
+                        cx: cx1,
+                        cy: cy1,
+                        scale: scale1,
+                    });
+
+                    let cx = cx1 * ssf;
+                    let cy = cy1 * ssf;
+                    let scale = scale1 * ssf;
+                    let screen = |u: f64, v: f64, depth: f64| {
+                        let sx = cx + (u - u_mid) * scale;
+                        let sy = cy - (v - v_mid) * scale;
+                        let sz = (depth - d_min) * inv_d_span;
+                        [sx as f32, sy as f32, sz as f32]
+                    };
+                    if cached.is_some() {
+                        let mut remaining = proj_verts.as_mut_slice();
+                        for &points in &projected_parts {
+                            let (out, rest) = remaining.split_at_mut(points.len());
+                            for (dst, p) in out.iter_mut().zip(points) {
+                                *dst = screen(p.x, p.y, p.z);
+                            }
+                            remaining = rest;
+                        }
+                        debug_assert!(remaining.is_empty());
+                    } else {
+                        for (dst, &p) in proj_verts.iter_mut().zip(vertices()) {
+                            *dst = screen(p.dot(cam.right), p.dot(cam.up), p.dot(cam.fwd));
+                        }
+                    }
+
+                    // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
+                    let half_u = 0.5 * (u_max - u_min) * scale;
+                    let half_v = 0.5 * (v_max - v_min) * scale;
+                    (
+                        ((cx - half_u).floor() as i32 - 2).max(vp.0),
+                        ((cy - half_v).floor() as i32 - 2).max(vp.1),
+                        ((cx + half_u).ceil() as i32 + 2).min(vp.2),
+                        ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                    )
+                };
+                let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
+                let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+
+                let persp_frame = frame.filter(|f| f.perspective);
+                let paint_frame = |g: TriGeom| {
+                    persp_frame.filter(|_| !g.uniform_base())
+                };
+                let depths = blend::depths(mesh, &blend_faces, &proj_verts);
+                let mut translucent_indices = Vec::new();
+                for (base, draws) in &batches {
+                    let proj_verts = &proj_verts[*base..];
+                    let shades = &draws.shades;
+                    for (ti, &g) in draws.geoms.iter().enumerate() {
+                        // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
+                        let view_dir = match persp_frame {
+                            Some(f) => (mesh.verts[g.verts[0] as usize] - f.eye).normalized(),
+                            None => cam.fwd,
+                        };
+                        let back_facing = g.face_n.dot(view_dir) > 0.05;
+                        if back_facing && !g.double_sided() {
+                            continue;
+                        }
+                        if g.is_translucent() {
+                            let group = blend_faces[shades[ti].blend_slot as usize].group;
+                            translucent_indices.push((depths[group] as f32, group, ti, back_facing));
+                            continue;
+                        }
+                        let p0 = proj_verts[g.verts[0] as usize];
+                        let p1 = proj_verts[g.verts[1] as usize];
+                        let p2 = proj_verts[g.verts[2] as usize];
+                        let flip = if back_facing { -1.0 } else { 1.0 };
+                        if g.is_section_cap() {
+                            fb.raster_tri_hatched(p0, p1, p2, [238, 146, 108], [72, 38, 30], vp);
+                        } else if g.is_smooth() {
+                            fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
+                                let s = &shades[ti];
+                                let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                                    let nv = nv * flip;
+                                    let ndotk = nv.dot(key_dir).max(0.0);
+                                    let ndotf = nv.dot(fill_dir).max(0.0);
+                                    let hemi = 0.5 + 0.5 * nv.z;
+                                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                                    [
+                                        ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                                        ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                                        ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                                    ]
+                                };
+                                rotate_rgb(
+                                    shade(s.corner_n[0], s.base[0]),
+                                    shade(s.corner_n[1], s.base[1]),
+                                    shade(s.corner_n[2], s.base[2]),
+                                    rot,
+                                )
+                            });
+                        } else if g.uniform_base() {
+                            fb.raster_tri_lazy(p0, p1, p2, vp, &mut || {
+                                let s = &shades[ti];
+                                let n = g.face_n * flip;
+                                let ndotk = n.dot(key_dir).max(0.0);
+                                let ndotf = n.dot(fill_dir).max(0.0);
+                                let hemi = 0.5 + 0.5 * n.z;
+                                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                                [
+                                    ((s.base[0][0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
+                                    ((s.base[0][1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
+                                    ((s.base[0][2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
+                                ]
+                            });
+                        } else {
+                            fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
+                                let s = &shades[ti];
+                                let n = g.face_n * flip;
+                                let ndotk = n.dot(key_dir).max(0.0);
+                                let ndotf = n.dot(fill_dir).max(0.0);
+                                let hemi = 0.5 + 0.5 * n.z;
+                                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                                let col = |base: [f32; 3]| {
+                                    [
+                                        ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
+                                        ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
+                                        ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
+                                    ]
+                                };
+                                rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
+                            });
+                        }
                     }
                 }
 
-                // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
-                let half_u = 0.5 * (u_max - u_min) * scale;
-                let half_v = 0.5 * (v_max - v_min) * scale;
-                (
-                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
-                )
-            };
-            let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-            let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+                fb.record_dirty(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
+                if options.transparent {
+                    let Framebuffer { alpha, zbuf, .. } = &mut *fb;
+                    let mask_vp = if alpha_dirty_ready { ssao_vp } else { vp };
+                    let ax0 = mask_vp.0.max(0) as usize;
+                    let ay0 = mask_vp.1.max(0) as usize;
+                    let ax1 = (mask_vp.2.max(0) as usize).min(rw);
+                    let ay1 = (mask_vp.3.max(0) as usize).min(rh);
+                    if ax0 == 0 && ax1 == rw {
+                        let start = ay0 * rw;
+                        let end = ay1 * rw;
+                        crate::simd::zbuf_to_alpha_mask(&zbuf[start..end], &mut alpha[start..end]);
+                    } else {
+                        for y in ay0..ay1 {
+                            let start = y * rw + ax0;
+                            let end = y * rw + ax1;
+                            crate::simd::zbuf_to_alpha_mask(&zbuf[start..end], &mut alpha[start..end]);
+                        }
+                    }
+                }
 
-            let persp_frame = frame.filter(|f| f.perspective);
-            let paint_frame = |g: TriGeom| {
-                persp_frame.filter(|_| !g.uniform_base())
-            };
-            let depths = blend::depths(mesh, &blend_faces, &proj_verts);
-            let mut translucent_indices = Vec::new();
-            for (base, draws) in &batches {
-                let proj_verts = &proj_verts[*base..];
-                let shades = &draws.shades;
-                for (ti, &g) in draws.geoms.iter().enumerate() {
-                    // Backface cull on outward-wound solids unless double_sided (cam.fwd points into scene)
-                    let view_dir = match persp_frame {
-                        Some(f) => (mesh.verts[g.verts[0] as usize] - f.eye).normalized(),
-                        None => cam.fwd,
+                // Crisp dark feature edges on opaque geometry
+                let infinity_depth = frame
+                    .filter(|f| f.perspective)
+                    .map(|f| f.buffer_depth(f64::INFINITY) as f32);
+                let edge_col = if options.mode == RenderMode::Wire {
+                    [26, 34, 46]
+                } else {
+                    [32, 42, 58]
+                };
+                for (part, (base, draws)) in parts.iter().zip(&batches) {
+                    let edges = if use_part_cache {
+                        part.topology.as_ref().map_or(&draws.feature_edges, |data| &data.edges)
+                    } else {
+                        &draws.feature_edges
                     };
-                    let back_facing = g.face_n.dot(view_dir) > 0.05;
-                    if back_facing && !g.double_sided() {
-                        continue;
+                    let projected = &proj_verts[*base..];
+                    for &(a, b) in edges {
+                        fb.draw_line_z(projected[a], projected[b], edge_col, infinity_depth, vp);
                     }
-                    if g.is_translucent() {
-                        let group = blend_faces[shades[ti].blend_slot as usize].group;
-                        translucent_indices.push((depths[group] as f32, group, ti, back_facing));
-                        continue;
-                    }
-                    let p0 = proj_verts[g.verts[0] as usize];
-                    let p1 = proj_verts[g.verts[1] as usize];
-                    let p2 = proj_verts[g.verts[2] as usize];
-                    let flip = if back_facing { -1.0 } else { 1.0 };
-                    if g.is_smooth() {
-                        fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, *vp, &mut |rot| {
-                            let s = &shades[ti];
+                }
+
+                // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
+                apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+                // If geometry touched the viewport border, `apply_ssao_and_silhouettes` skipped
+                // the 1px outer frame; fall back to `ssao_vp` bounds for soundness.
+                if ssao_vp.0 <= vp.0 || ssao_vp.1 <= vp.1 || ssao_vp.2 >= vp.2 || ssao_vp.3 >= vp.3 {
+                    fb.mark_row_rect(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
+                }
+
+                // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
+                if !translucent_indices.is_empty() {
+                    fb.mark_row_rect(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
+                    translucent_indices.sort_unstable_by(|a, b| {
+                        // Keep each patch together even when several share a depth.
+                        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+                    });
+                    for &(_, _, ti, back_facing) in &translucent_indices {
+                        let g = first_geoms[ti];
+                        let s = &first_shades[ti];
+                        let flip = if back_facing { -1.0 } else { 1.0 };
+                        let p0 = proj_verts[g.verts[0] as usize];
+                        let p1 = proj_verts[g.verts[1] as usize];
+                        let p2 = proj_verts[g.verts[2] as usize];
+                        fb.raster_tri_blend_lazy(paint_frame(g), p0, p1, p2, s.alpha, vp, &mut |rot| {
                             let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
                                 let nv = nv * flip;
                                 let ndotk = nv.dot(key_dir).max(0.0);
                                 let ndotf = nv.dot(fill_dir).max(0.0);
                                 let hemi = 0.5 + 0.5 * nv.z;
-                                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                                let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
                                 [
                                     ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
                                     ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
                                     ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
                                 ]
                             };
+                            let n = if g.is_smooth() { s.corner_n } else { [g.face_n; 3] };
                             rotate_rgb(
-                                shade(s.corner_n[0], s.base[0]),
-                                shade(s.corner_n[1], s.base[1]),
-                                shade(s.corner_n[2], s.base[2]),
+                                shade(n[0], s.base[0]),
+                                shade(n[1], s.base[1]),
+                                shade(n[2], s.base[2]),
                                 rot,
                             )
                         });
-                    } else if g.uniform_base() {
-                        fb.raster_tri_lazy(p0, p1, p2, *vp, &mut || {
-                            let s = &shades[ti];
-                            let n = g.face_n * flip;
-                            let ndotk = n.dot(key_dir).abs();
-                            let ndotf = n.dot(fill_dir).max(0.0);
-                            let hemi = 0.5 + 0.5 * n.z;
-                            let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                            [
-                                ((s.base[0][0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
-                                ((s.base[0][1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
-                                ((s.base[0][2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
-                            ]
-                        });
-                    } else {
-                        fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, *vp, &mut |rot| {
-                            let s = &shades[ti];
-                            let n = g.face_n * flip;
-                            let ndotk = n.dot(key_dir).abs();
-                            let ndotf = n.dot(fill_dir).max(0.0);
-                            let hemi = 0.5 + 0.5 * n.z;
-                            let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                            let col = |base: [f32; 3]| {
-                                [
-                                    ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                    ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                    ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                                ]
-                            };
-                            rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
-                        });
                     }
                 }
-            }
 
-            fb.record_dirty(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
-            if options.transparent {
-                let Framebuffer { alpha, zbuf, .. } = &mut *fb;
-                let mask_vp = if alpha_dirty_ready { ssao_vp } else { *vp };
-                let ax0 = mask_vp.0.max(0) as usize;
-                let ay0 = mask_vp.1.max(0) as usize;
-                let ax1 = (mask_vp.2.max(0) as usize).min(width);
-                let ay1 = (mask_vp.3.max(0) as usize).min(height);
-                if ax0 == 0 && ax1 == width {
-                    let start = ay0 * width;
-                    let end = ay1 * width;
-                    crate::simd::zbuf_to_alpha_mask(&zbuf[start..end], &mut alpha[start..end]);
-                } else {
-                    for y in ay0..ay1 {
-                        let start = y * width + ax0;
-                        let end = y * width + ax1;
-                        crate::simd::zbuf_to_alpha_mask(&zbuf[start..end], &mut alpha[start..end]);
-                    }
-                }
-            }
-
-            // Crisp dark feature edges on opaque geometry
-            let infinity_depth = frame
-                .filter(|f| f.perspective)
-                .map(|f| f.buffer_depth(f64::INFINITY) as f32);
-            for (part, (base, draws)) in parts.iter().zip(&batches) {
-                let edges = part.topology.as_ref().map_or(&draws.feature_edges, |data| &data.edges);
-                let projected = &proj_verts[*base..];
-                for &(a, b) in edges {
-                    fb.draw_line_z(projected[a], projected[b], [32, 42, 58], infinity_depth, *vp);
-                }
-            }
-
-            // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-            apply_ssao_and_silhouettes(&mut fb, ssao_vp);
-            // If geometry touched the viewport border, `apply_ssao_and_silhouettes` skipped
-            // the 1px outer frame; fall back to `ssao_vp` bounds for soundness.
-            if ssao_vp.0 <= vp.0 || ssao_vp.1 <= vp.1 || ssao_vp.2 >= vp.2 || ssao_vp.3 >= vp.3 {
-                fb.mark_row_rect(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
-            }
-
-            // Back-to-front alpha-blended translucent pass (tested against opaque zbuf)
-            if !translucent_indices.is_empty() {
-                fb.mark_row_rect(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
-                translucent_indices.sort_unstable_by(|a, b| {
-                    // Keep each patch together even when several share a depth.
-                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2))
+                deferred_overlays.push(DeferredOverlay {
+                    label,
+                    vp: *orig_vp,
+                    metrics: ortho_metrics,
                 });
-                for &(_, _, ti, back_facing) in &translucent_indices {
-                    let g = first_geoms[ti];
-                    let s = &first_shades[ti];
-                    let flip = if back_facing { -1.0 } else { 1.0 };
-                    let p0 = proj_verts[g.verts[0] as usize];
-                    let p1 = proj_verts[g.verts[1] as usize];
-                    let p2 = proj_verts[g.verts[2] as usize];
-                    fb.raster_tri_blend_lazy(paint_frame(g), p0, p1, p2, s.alpha, *vp, &mut |rot| {
-                        let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                            let nv = nv * flip;
-                            let ndotk = nv.dot(key_dir).max(0.0);
-                            let ndotf = nv.dot(fill_dir).max(0.0);
-                            let hemi = 0.5 + 0.5 * nv.z;
-                            let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
-                            [
-                                ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                            ]
-                        };
-                        let n = if g.is_smooth() { s.corner_n } else { [g.face_n; 3] };
-                        rotate_rgb(
-                            shade(n[0], s.base[0]),
-                            shade(n[1], s.base[1]),
-                            shade(n[2], s.base[2]),
-                            rot,
-                        )
-                    });
-                }
             }
+
+            if ss == 2 {
+                // 2x2 box-filter downsample from (2*width, 2*height) to (width, height) (#788).
+                let mut down_rgb = vec![0u8; width * height * 3];
+                for y in 0..height {
+                    let r0 = (y * 2) * rw * 3;
+                    let r1 = (y * 2 + 1) * rw * 3;
+                    let dst_row = y * width * 3;
+                    for x in 0..width {
+                        let s0 = r0 + x * 6;
+                        let s1 = r1 + x * 6;
+                        let d = dst_row + x * 3;
+                        for c in 0..3 {
+                            let sum = fb.rgb[s0 + c] as u16
+                                + fb.rgb[s0 + 3 + c] as u16
+                                + fb.rgb[s1 + c] as u16
+                                + fb.rgb[s1 + 3 + c] as u16;
+                            down_rgb[d + c] = ((sum + 2) >> 2) as u8;
+                        }
+                    }
+                }
+                fb.rgb = down_rgb;
+                if options.transparent {
+                    let mut down_a = vec![0u8; width * height];
+                    for y in 0..height {
+                        let r0 = (y * 2) * rw;
+                        let r1 = (y * 2 + 1) * rw;
+                        let dst_row = y * width;
+                        for x in 0..width {
+                            let s0 = r0 + x * 2;
+                            let s1 = r1 + x * 2;
+                            let sum = fb.alpha[s0] as u16
+                                + fb.alpha[s0 + 1] as u16
+                                + fb.alpha[s1] as u16
+                                + fb.alpha[s1 + 1] as u16;
+                            down_a[dst_row + x] = ((sum + 2) >> 2) as u8;
+                        }
+                    }
+                    fb.alpha = down_a;
+                }
+                fb.w = width;
+                fb.h = height;
+                fb.row_bounds_valid = false;
+                fb.dirty_overflow = true;
+                fb.bg_valid = false;
+                fb.alpha_valid = false;
+                fb.zbuf_valid = false;
+            }
+
+            for DeferredOverlay {
+                label,
+                vp: orig_vp,
+                metrics: ortho_metrics,
+            } in deferred_overlays
+            {
+                if options.mode == RenderMode::Scale {
+                    if let Some(m) = ortho_metrics {
+                        let is_iso = label.starts_with("ISO");
+                        draw_scale_overlay(
+                            &mut fb,
+                            orig_vp,
+                            (m.u_min, m.u_max, m.v_min, m.v_max),
+                            (m.u_mid, m.v_mid, m.cx, m.cy, m.scale),
+                            !is_iso,
+                            mesh_size,
+                            options.unit_label,
+                            is_iso || views.len() == 1,
+                        );
+                        fb.row_bounds_valid = false;
+                        fb.dirty_overflow = true;
+                        fb.bg_valid = false;
+                        fb.alpha_valid = false;
+                    }
+                }
 
                 if !options.hide_labels {
-                    fb.draw_label(vp.0 + 8, vp.1 + 8, label);
-                    let lx0 = vp.0 + 8;
-                    let ly0 = vp.1 + 8;
-                    let lx1 = vp.0 + 8 + label.len() as i32 * 8;
-                    let ly1 = vp.1 + 18;
+                    let tag_owned;
+                    let tag: &str = match options.mode {
+                        RenderMode::Shaded => label,
+                        RenderMode::Section => {
+                            tag_owned = format!("{label}-SEC");
+                            &tag_owned
+                        }
+                        RenderMode::Wire => {
+                            tag_owned = format!("{label}-WIRE");
+                            &tag_owned
+                        }
+                        RenderMode::Scale => {
+                            tag_owned = format!("{label}-SCALE");
+                            &tag_owned
+                        }
+                    };
+                    let lx0 = orig_vp.0 + 8;
+                    let ly0 = orig_vp.1 + 8;
+                    let lx1 = lx0 + tag.len() as i32 * 8;
+                    let ly1 = ly0 + 10;
+                    fb.draw_label(lx0, ly0, tag);
                     fb.record_dirty(lx0, ly0, lx1, ly1);
                     fb.mark_row_rect(lx0, ly0, lx1, ly1);
                 }
@@ -5441,7 +5863,7 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result
     render_view_png_with_options(mesh, size, view, PreviewOptions::default())
 }
 
-/// Render a named PNG preview with explicit background and label settings.
+/// Render a named PNG preview with explicit background, label, and diagnostic mode settings.
 pub fn render_view_png_with_options(
     mesh: &PolyMesh,
     size: usize,
@@ -5470,12 +5892,51 @@ pub(crate) fn render_view(
 ) -> Result<Vec<u8>, String> {
     let size = preview_size(size);
     let vp = (0, 0, size as i32, size as i32);
-    let render = |views: &[ViewSpec<'_>]| {
-        render_framebuffer(parts, (size, size), views, options, None, format)
+    let view_lc = view.to_ascii_lowercase();
+    let sectioned: Option<PolyMesh> = if options.mode == RenderMode::Section && !parts.is_empty() {
+        let mut combined = None;
+        let source: &PolyMesh = if parts.len() == 1 {
+            parts[0].mesh
+        } else {
+            let mut m = parts[0].mesh.clone();
+            for p in &parts[1..] {
+                m.append_mesh(p.mesh);
+            }
+            combined.insert(m)
+        };
+        let bb = source.aabb();
+        if bb.is_valid() {
+            let c = bb.center();
+            let dir = match view_lc.as_str() {
+                "back" | "b" => Vec3::new(0.0, 1.0, 0.0),
+                "right" | "r" => Vec3::new(1.0, 0.0, 0.0),
+                "left" | "l" => Vec3::new(-1.0, 0.0, 0.0),
+                "top" | "t" => Vec3::new(0.0, 0.0, 1.0),
+                _ => Vec3::new(0.0, -1.0, 0.0),
+            };
+            let offset = c.dot(dir);
+            crate::remesh::bisect_mesh(source, dir, offset, false, 0)
+                .ok()
+                .filter(|m| !m.faces.is_empty() && !m.verts.is_empty())
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    match view.to_ascii_lowercase().as_str() {
+    let single_part;
+    let active_parts: &[PreviewPart<'_>] = if let Some(ref cut) = sectioned {
+        single_part = [PreviewPart::new(cut)];
+        &single_part
+    } else {
+        parts
+    };
+    let render = |views: &[ViewSpec<'_>]| {
+        render_framebuffer(active_parts, (size, size), views, options, None, format)
+    };
+    match view_lc.as_str() {
         "quad" | "all" => {
-            render(&quad_view_specs(projection::world_extents(parts), size))
+            render(&quad_view_specs(projection::world_extents(active_parts), size))
         }
         "front" | "f" => render(&[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)]),
         "back" | "b" => render(&[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)]),
@@ -5486,6 +5947,168 @@ pub(crate) fn render_view(
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
         )),
+    }
+}
+
+/// Render a named view with explicit [`PreviewOptions`] to a PNG file.
+pub fn render_view_png_file_with_options(
+    mesh: &PolyMesh,
+    path: &Path,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+) -> Result<(), String> {
+    let bytes = render_view_png_with_options(mesh, size, view, options)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+fn nice_tick_step(target: f64) -> f64 {
+    if !target.is_finite() || target <= 0.0 {
+        return 1.0;
+    }
+    let exp = target.log10().floor();
+    let pow10 = 10.0_f64.powf(exp);
+    let frac = target / pow10;
+    let nice = if frac <= 1.5 {
+        1.0
+    } else if frac <= 3.5 {
+        2.0
+    } else if frac <= 7.5 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * pow10
+}
+
+fn fmt_tick_num(v: f64) -> String {
+    let v = if v.abs() < 1e-9 { 0.0 } else { v };
+    if (v - v.round()).abs() < 1e-4 && v.abs() < 1e6 {
+        format!("{}", v.round() as i64)
+    } else if v.abs() >= 10.0 {
+        format!("{v:.1}")
+    } else if v.abs() >= 0.1 {
+        format!("{v:.2}")
+    } else {
+        format!("{v:.3}")
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "self-contained orthographic ruler/scale overlay taking viewport, projection bounds, and unit metadata"
+)]
+fn draw_scale_overlay(
+    fb: &mut Framebuffer,
+    vp: (i32, i32, i32, i32),
+    bounds: (f64, f64, f64, f64),
+    proj: (f64, f64, f64, f64, f64),
+    is_ortho: bool,
+    mesh_size: Vec3,
+    unit_label: Option<&str>,
+    show_size_banner: bool,
+) {
+    let (u_min, u_max, v_min, v_max) = bounds;
+    let (u_mid, v_mid, cx, cy, scale) = proj;
+    if !scale.is_finite() || scale <= 1e-9 {
+        return;
+    }
+    let ruler_col = [74, 88, 108];
+    let grid_col = [224, 230, 240];
+    let vpw = (vp.2 - vp.0) as f64;
+    let vph = (vp.3 - vp.1) as f64;
+    let step = nice_tick_step((u_max - u_min).max(v_max - v_min).max(1e-4) / 4.5);
+
+    if is_ortho && vpw >= 96.0 && vph >= 96.0 {
+        let axis_y = vp.3 - 14;
+        let axis_x = vp.0 + 18;
+        fb.draw_hline(axis_x, vp.2 - 6, axis_y, ruler_col, vp);
+        fb.draw_vline(axis_x, vp.1 + 22, axis_y, ruler_col, vp);
+
+        let u_start = (u_min / step).floor() as i64;
+        let u_end = (u_max / step).ceil() as i64;
+        let mut last_lbl_x = i32::MIN;
+        for k in u_start..=u_end {
+            let u = k as f64 * step;
+            let sx = (cx + (u - u_mid) * scale).round() as i32;
+            if sx <= axis_x + 2 || sx >= vp.2 - 6 {
+                continue;
+            }
+            // Faint background grid line behind rendered mesh pixels
+            for y in (vp.1 + 22)..axis_y {
+                let pi = y as usize * fb.w + sx as usize;
+                if fb.zbuf[pi] > 1.5 {
+                    fb.set_px(sx, y, grid_col[0], grid_col[1], grid_col[2]);
+                }
+            }
+            fb.draw_vline(sx, axis_y - 3, axis_y + 2, ruler_col, vp);
+            if sx.saturating_sub(last_lbl_x) >= 26 {
+                let lbl = fmt_tick_num(u);
+                let lw = (lbl.len() as i32) * 4;
+                if sx - lw / 2 > axis_x && sx + lw / 2 < vp.2 - 2 {
+                    fb.draw_label_small(sx - lw / 2, axis_y + 4, &lbl, ruler_col);
+                    last_lbl_x = sx;
+                }
+            }
+        }
+
+        let v_start = (v_min / step).floor() as i64;
+        let v_end = (v_max / step).ceil() as i64;
+        let mut last_lbl_y = i32::MAX;
+        for k in v_start..=v_end {
+            let v = k as f64 * step;
+            let sy = (cy - (v - v_mid) * scale).round() as i32;
+            if sy <= vp.1 + 24 || sy >= axis_y - 2 {
+                continue;
+            }
+            for x in (axis_x + 1)..(vp.2 - 6) {
+                let pi = sy as usize * fb.w + x as usize;
+                if fb.zbuf[pi] > 1.5 {
+                    fb.set_px(x, sy, grid_col[0], grid_col[1], grid_col[2]);
+                }
+            }
+            fb.draw_hline(axis_x - 2, axis_x + 3, sy, ruler_col, vp);
+            if last_lbl_y.saturating_sub(sy) >= 14 {
+                let lbl = fmt_tick_num(v);
+                fb.draw_label_small(vp.0 + 2, sy - 2, &lbl, ruler_col);
+                last_lbl_y = sy;
+            }
+        }
+    } else {
+        // Calibrated scale bar on ISO panel
+        let bar_world = nice_tick_step((vpw * 0.22) / scale);
+        let bar_px = (bar_world * scale).round() as i32;
+        if bar_px >= 12 && bar_px <= (vp.2 - vp.0) / 2 {
+            let bx1 = vp.2 - 10;
+            let bx0 = bx1 - bar_px;
+            let by = vp.3 - 10;
+            fb.draw_hline(bx0, bx1, by, ruler_col, vp);
+            fb.draw_hline(bx0, bx1, by - 1, ruler_col, vp);
+            fb.draw_vline(bx0, by - 4, by + 2, ruler_col, vp);
+            fb.draw_vline(bx1, by - 4, by + 2, ruler_col, vp);
+            let unit = unit_label.unwrap_or("");
+            let lbl = format!("{}{}", fmt_tick_num(bar_world), unit);
+            let lw = (lbl.len() as i32) * 4;
+            fb.draw_label_small(bx0 + (bar_px - lw) / 2, by - 9, &lbl, ruler_col);
+        }
+    }
+
+    if show_size_banner && mesh_size.x.is_finite() {
+        let unit = unit_label.unwrap_or("");
+        let banner = format!(
+            "{}X{}X{}{}",
+            fmt_tick_num(mesh_size.x),
+            fmt_tick_num(mesh_size.y),
+            fmt_tick_num(mesh_size.z),
+            unit
+        );
+        let bw = (banner.len() as i32) * 4;
+        if vp.2 - bw - 8 > vp.0 + 48 {
+            fb.draw_label_small(vp.2 - bw - 8, vp.1 + 10, &banner, ruler_col);
+        }
     }
 }
 
@@ -6654,6 +7277,378 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Designer-supplied fit designation attached to a bore callout in an SVG blueprint.
+///
+/// Fit designations are never invented automatically; they appear on a drawing only when
+/// explicitly supplied via [`BlueprintOptions::fit_callouts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitCalloutSpec {
+    /// Optional nominal bore diameter (in model units) to target; `None` targets the primary
+    /// (largest) standalone bore.
+    pub nominal_diameter: Option<f64>,
+    /// Fit or tolerance class string, e.g. `"H7"` or `"H7/g6"`.
+    pub designation: String,
+}
+
+impl FitCalloutSpec {
+    /// Parse `"H7"` (primary bore) or `"20=H7"` / `"Ø20=H7"` / `"20:H7"` (targeted nominal bore).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return Err("fit callout specification must not be empty".into());
+        }
+        let split = s.find('=').or_else(|| s.find(':'));
+        if let Some(idx) = split {
+            let dia_part = s[..idx]
+                .trim()
+                .trim_start_matches('Ø')
+                .trim_start_matches('ø')
+                .trim();
+            let desig = s[idx + 1..].trim();
+            if desig.is_empty() {
+                return Err(format!("missing fit designation in '{spec}'"));
+            }
+            let dia = dia_part
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    format!("invalid nominal bore diameter '{dia_part}' in fit spec '{spec}'")
+                })?;
+            Ok(Self {
+                nominal_diameter: Some(dia),
+                designation: desig.to_string(),
+            })
+        } else {
+            Ok(Self {
+                nominal_diameter: None,
+                designation: s.to_string(),
+            })
+        }
+    }
+}
+
+/// Opt-in engineering blueprint annotation options.
+///
+/// [`BlueprintOptions::default`] leaves SVG output byte-for-byte identical to the baseline
+/// overall-dimension blueprint.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlueprintOptions {
+    /// Emit `Ød` bore callouts and `"n × Ød on ØD bolt circle"` patterns on orthographic views
+    /// aligned with the bore axis.
+    pub feature_callouts: bool,
+    /// Designer-supplied ISO fit designations attached to matching bore callouts.
+    pub fit_callouts: Vec<FitCalloutSpec>,
+}
+
+impl BlueprintOptions {
+    #[inline]
+    pub fn wants_callouts(&self) -> bool {
+        self.feature_callouts || !self.fit_callouts.is_empty()
+    }
+}
+
+fn format_callout_number(val: f64) -> String {
+    let rounded = (val * 1000.0).round() / 1000.0;
+    let s = format!("{rounded:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_svg_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn circumcenter_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let (ax, ay) = p0;
+    let (bx, by) = p1;
+    let (cx, cy) = p2;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ax - ux).hypot(ay - uy);
+    (ux.is_finite() && uy.is_finite() && r.is_finite() && r > 1e-6).then_some((ux, uy, r))
+}
+
+fn detect_bolt_circle(pts: &[(f64, f64)], bore_dia: f64) -> Option<(f64, f64, f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let check_center = |cx: f64, cy: f64| -> Option<(f64, f64, f64)> {
+        let mut r_sum = 0.0;
+        for &(u, v) in pts {
+            r_sum += (u - cx).hypot(v - cy);
+        }
+        let r_mean = r_sum / (pts.len() as f64);
+        if r_mean <= 0.5 * bore_dia {
+            return None;
+        }
+        let tol = (0.02 * r_mean).max(1e-3);
+        let all_on_circle = pts
+            .iter()
+            .all(|&(u, v)| ((u - cx).hypot(v - cy) - r_mean).abs() <= tol);
+        all_on_circle.then_some((cx, cy, r_mean))
+    };
+
+    // First try the arithmetic centroid (exact for all symmetric bolt patterns).
+    let inv_n = 1.0 / (pts.len() as f64);
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() * inv_n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() * inv_n;
+    if let Some(res) = check_center(mx, my) {
+        return Some(res);
+    }
+
+    // Fallback for partial-arc bolt circles (3+ holes spanning < 360 deg).
+    let (ux, uy, _) = circumcenter_2d(pts[0], pts[pts.len() / 2], pts[pts.len() - 1])?;
+    check_center(ux, uy)
+}
+
+fn match_fit_designation(
+    dia: f64,
+    is_primary_standalone: bool,
+    fits: &[FitCalloutSpec],
+) -> Option<&str> {
+    let tol = (0.01 * dia).max(0.05);
+    if let Some(spec) = fits.iter().find(|f| {
+        f.nominal_diameter
+            .is_some_and(|nom| (nom - dia).abs() <= tol)
+    }) {
+        return Some(spec.designation.as_str());
+    }
+    if is_primary_standalone {
+        if let Some(spec) = fits.iter().find(|f| f.nominal_diameter.is_none()) {
+            return Some(spec.designation.as_str());
+        }
+    }
+    None
+}
+
+struct BlueprintViewFrame<'a> {
+    cam: &'a OrthoCam,
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    cx: f64,
+    cy: f64,
+    u_mid: f64,
+    v_mid: f64,
+    scale: f64,
+}
+
+fn emit_view_feature_callouts(
+    svg: &mut String,
+    bores: &[&crate::features::CylindricalFeature],
+    frame: &BlueprintViewFrame<'_>,
+    fits: &[FitCalloutSpec],
+) {
+    let BlueprintViewFrame {
+        cam,
+        vx,
+        vy,
+        vw,
+        cx,
+        cy,
+        u_mid,
+        v_mid,
+        scale,
+    } = *frame;
+    struct ProjBore {
+        u: f64,
+        v: f64,
+        radius: f64,
+        diameter: f64,
+    }
+    let mut aligned: Vec<ProjBore> = bores
+        .iter()
+        .filter(|b| Vec3::from_array(b.axis).dot(cam.fwd).abs() >= 0.996)
+        .map(|b| {
+            let c = Vec3::from_array(b.center);
+            ProjBore {
+                u: c.dot(cam.right),
+                v: c.dot(cam.up),
+                radius: b.radius,
+                diameter: b.diameter,
+            }
+        })
+        .collect();
+    if aligned.is_empty() {
+        return;
+    }
+    // Sort deterministically: largest diameter first, then (u, v).
+    aligned.sort_shared_by(|a, b| {
+        b.diameter
+            .total_cmp(&a.diameter)
+            .then_with(|| a.u.total_cmp(&b.u))
+            .then_with(|| a.v.total_cmp(&b.v))
+    });
+
+    // Cluster aligned bores by matching diameter.
+    let mut dia_groups: Vec<Vec<usize>> = Vec::new();
+    for (i, b) in aligned.iter().enumerate() {
+        let tol = (0.01 * b.diameter).max(0.05);
+        if let Some(g) = dia_groups
+            .iter_mut()
+            .find(|g| (aligned[g[0]].diameter - b.diameter).abs() <= tol)
+        {
+            g.push(i);
+        } else {
+            dia_groups.push(vec![i]);
+        }
+    }
+
+    struct CalloutItem {
+        target_x: f64,
+        target_y: f64,
+        label: String,
+    }
+    let mut callouts: Vec<CalloutItem> = Vec::new();
+    let mut pcd_rings: Vec<(f64, f64, f64)> = Vec::new();
+    let mut bore_crosshairs: Vec<(f64, f64, f64)> = Vec::new();
+
+    // Determine primary standalone bore diameter (largest bore that is not part of a bolt circle).
+    let mut group_bolt_circles: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(dia_groups.len());
+    for g in &dia_groups {
+        let pts: Vec<(f64, f64)> = g.iter().map(|&idx| (aligned[idx].u, aligned[idx].v)).collect();
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        group_bolt_circles.push(detect_bolt_circle(&pts, mean_d));
+    }
+    let primary_standalone_group = dia_groups
+        .iter()
+        .enumerate()
+        .filter(|(gi, _)| group_bolt_circles[*gi].is_none())
+        .max_by(|(_, a), (_, b)| aligned[a[0]].diameter.total_cmp(&aligned[b[0]].diameter))
+        .map(|(gi, _)| gi);
+
+    let to_px = |u: f64, v: f64| -> (f64, f64) {
+        (cx + (u - u_mid) * scale, cy - (v - v_mid) * scale)
+    };
+
+    for (gi, g) in dia_groups.iter().enumerate() {
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        let d_str = format_callout_number(mean_d);
+        let is_primary = primary_standalone_group == Some(gi);
+        let fit_suffix = match_fit_designation(mean_d, is_primary, fits)
+            .map(|f| format!(" {}", escape_svg_text(f)))
+            .unwrap_or_default();
+
+        for &idx in g {
+            let b = &aligned[idx];
+            let (bx, by) = to_px(b.u, b.v);
+            bore_crosshairs.push((bx, by, (b.radius * scale).clamp(4.0, 14.0)));
+        }
+
+        if let Some((pcu, pcv, pcr)) = group_bolt_circles[gi] {
+            let (pcx, pcy) = to_px(pcu, pcv);
+            pcd_rings.push((pcx, pcy, pcr * scale));
+            // Pick the bolt hole closest to the upper-left corner of the view for a clean leader.
+            let rep_idx = *g
+                .iter()
+                .min_by(|&&ia, &&ib| {
+                    let (ax, ay) = to_px(aligned[ia].u, aligned[ia].v);
+                    let (bx, by) = to_px(aligned[ib].u, aligned[ib].v);
+                    (ax + ay).total_cmp(&(bx + by))
+                })
+                .expect("non-empty bore group");
+            let rep = &aligned[rep_idx];
+            let (rx, ry) = to_px(rep.u, rep.v);
+            let pcd_str = format_callout_number(2.0 * pcr);
+            let label = format!(
+                "{} × Ø{d_str}{fit_suffix} on Ø{pcd_str} bolt circle",
+                g.len()
+            );
+            callouts.push(CalloutItem {
+                target_x: rx,
+                target_y: ry,
+                label,
+            });
+        } else {
+            let rep = &aligned[g[0]];
+            let (bx, by) = to_px(rep.u, rep.v);
+            // Aim leader arrow at the 45-deg upper-right rim of the bore circle.
+            let r_px = rep.radius * scale;
+            let rim_x = bx + r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let rim_y = by - r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let label = if g.len() > 1 {
+                format!("{} × Ø{d_str}{fit_suffix}", g.len())
+            } else {
+                format!("Ø{d_str}{fit_suffix}")
+            };
+            callouts.push(CalloutItem {
+                target_x: rim_x,
+                target_y: rim_y,
+                label,
+            });
+        }
+    }
+
+    svg.push_str(
+        r##"<g class="feature-callouts" stroke="#0369a1" stroke-width="1.0" fill="#0369a1" font-family="ui-monospace, Menlo, monospace" font-size="11">
+"##,
+    );
+    // Dashed pitch circles
+    for (pcx, pcy, pcr_px) in pcd_rings {
+        svg.push_str(&format!(
+            r##"<circle cx="{pcx:.2}" cy="{pcy:.2}" r="{pcr_px:.2}" fill="none" stroke-dasharray="6,3,1.5,3" stroke-opacity="0.65"/>
+"##
+        ));
+    }
+    // Bore center crosshairs
+    for (bx, by, arm) in bore_crosshairs {
+        let half = (arm * 0.45).clamp(3.0, 8.0);
+        svg.push_str(&format!(
+            r##"<line x1="{:.2}" y1="{by:.2}" x2="{:.2}" y2="{by:.2}" stroke-opacity="0.45"/>
+<line x1="{bx:.2}" y1="{:.2}" x2="{bx:.2}" y2="{:.2}" stroke-opacity="0.45"/>
+"##,
+            bx - half,
+            bx + half,
+            by - half,
+            by + half
+        ));
+    }
+    // Leader lines stacked neatly along the top margin of the view box (below the view title)
+    for (ci, item) in callouts.iter().enumerate() {
+        let label_y = vy + 46.0 + (ci as f64) * 18.0;
+        let on_right = ci % 2 == 0;
+        let (elbow_x, text_x, anchor) = if on_right {
+            (vx + vw - 22.0, vx + vw - 18.0, "end")
+        } else {
+            (vx + 22.0, vx + 18.0, "start")
+        };
+        let shoulder_x = if on_right {
+            (item.target_x + 28.0).min(elbow_x - 16.0)
+        } else {
+            (item.target_x - 28.0).max(elbow_x + 16.0)
+        };
+        svg.push_str(&format!(
+            r##"<polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" marker-start="url(#arr)"/>
+<text x="{text_x:.1}" y="{:.1}" text-anchor="{anchor}" stroke="none">{}</text>
+"##,
+            item.target_x,
+            item.target_y,
+            shoulder_x,
+            label_y,
+            elbow_x,
+            label_y,
+            label_y - 3.0,
+            item.label
+        ));
+    }
+    svg.push_str("</g>\n");
+}
+
 /// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String
 /// (using metres for dimension labels).
 pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
@@ -6667,11 +7662,27 @@ pub fn render_blueprint_svg_string_with_unit(
     title: &str,
     unit: crate::units::Unit,
 ) -> Result<String, String> {
+    render_blueprint_svg_string_with_options(mesh, title, unit, &BlueprintOptions::default())
+}
+
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String,
+/// labeling dimensions and volume with `unit` and optionally emitting bore & bolt-circle callouts.
+pub fn render_blueprint_svg_string_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<String, String> {
     use std::fmt::Write as _;
     let unit_sym = unit.symbol();
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot draw blueprint of empty mesh".into());
     }
+    let extracted_bores = if opts.wants_callouts() {
+        Some(crate::features::extract_features(mesh))
+    } else {
+        None
+    };
     let cos_thresh = 22.0f64.to_radians().cos();
     let crate::invariants::BlueprintMeshData {
         size: sz,
@@ -6711,6 +7722,7 @@ pub fn render_blueprint_svg_string_with_unit(
     } else {
         vec![0u8; face_normals.len()]
     };
+    let mut view_edges: Vec<(Vec3, Vec3)> = Vec::with_capacity(feature_edges.len() + 64);
 
     for (label, cam, (vx, vy, vw, vh), dims) in &views {
         let mut u_min = f64::INFINITY;
@@ -6765,47 +7777,58 @@ pub fn render_blueprint_svg_string_with_unit(
             }
         }
 
-        svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
-        let mut emit_edge = |ui: u32, vi: u32| {
-            let [au, av] = proj_uv[ui as usize];
-            let [bu, bv] = proj_uv[vi as usize];
-            let x0 = cx + (au - u_mid) * scale;
-            let y0 = cy - (av - v_mid) * scale;
-            let x1 = cx + (bu - u_mid) * scale;
-            let y1 = cy - (bv - v_mid) * scale;
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let d2 = dx * dx + dy * dy;
-            let visible = if d2 > 0.090001 && d2.is_finite() {
-                true
-            } else if d2 < 0.089999 {
-                false
-            } else {
-                dx.hypot(dy) > 0.3
-            };
-            if visible {
-                svg.push_str(r#"<line x1=""#);
-                crate::export::push_fixed2_str(&mut svg, x0);
-                svg.push_str(r#"" y1=""#);
-                crate::export::push_fixed2_str(&mut svg, y0);
-                svg.push_str(r#"" x2=""#);
-                crate::export::push_fixed2_str(&mut svg, x1);
-                svg.push_str(r#"" y2=""#);
-                crate::export::push_fixed2_str(&mut svg, y1);
-                svg.push_str(r#""/>"#);
-            }
-        };
-
+        view_edges.clear();
         for &(ui, vi) in &feature_edges {
-            emit_edge(ui, vi);
+            view_edges.push((mesh.verts[ui as usize], mesh.verts[vi as usize]));
         }
         for &(ui, vi, f0, f1) in &smooth_edges {
             let c0 = face_sign[f0 as usize];
             let c1 = face_sign[f1 as usize];
             if c0 != c1 && (c0 | c1) < 4 {
-                emit_edge(ui, vi);
+                view_edges.push((mesh.verts[ui as usize], mesh.verts[vi as usize]));
             }
         }
+        let (visible_edges, hidden_edges) = clip_edges_hlr(mesh, cam, &view_edges);
+        let emit_edge_list = |svg: &mut String, list: &[(Vec3, Vec3)]| {
+            for &(a, b) in list {
+                let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
+                let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
+                let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
+                let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let d2 = dx * dx + dy * dy;
+                let visible = if d2 > 0.090001 && d2.is_finite() {
+                    true
+                } else if d2 < 0.089999 {
+                    false
+                } else {
+                    dx.hypot(dy) > 0.3
+                };
+                if visible {
+                    svg.push_str(r#"<line x1=""#);
+                    crate::export::push_fixed2_str(svg, x0);
+                    svg.push_str(r#"" y1=""#);
+                    crate::export::push_fixed2_str(svg, y0);
+                    svg.push_str(r#"" x2=""#);
+                    crate::export::push_fixed2_str(svg, x1);
+                    svg.push_str(r#"" y2=""#);
+                    crate::export::push_fixed2_str(svg, y1);
+                    svg.push_str(r#""/>"#);
+                }
+            }
+        };
+        // Orthographic engineering panels show occluded interior features as light dashed hidden
+        // lines; the isometric 3/4 panel hides occluded segments cleanly (#146).
+        if dims.is_some() && !hidden_edges.is_empty() {
+            svg.push_str(
+                r##"<g stroke="#94a3b8" stroke-width="0.85" stroke-dasharray="4,3" stroke-linecap="round">"##,
+            );
+            emit_edge_list(&mut svg, &hidden_edges);
+            svg.push_str("</g>\n");
+        }
+        svg.push_str(r##"<g stroke="#0f172a" stroke-width="1.35" stroke-linecap="round">"##);
+        emit_edge_list(&mut svg, &visible_edges);
         svg.push_str("</g>\n");
 
         // Automatic engineering dimension callouts on orthographic views
@@ -6834,6 +7857,25 @@ pub fn render_blueprint_svg_string_with_unit(
                     dx + 5.0, dx + 5.0, dx + 8.0, 0.5 * (min_y + max_y) + 4.0
                 );
             }
+            if let Some(ref feats) = extracted_bores {
+                let bores: Vec<&crate::features::CylindricalFeature> = feats
+                    .cylinders
+                    .iter()
+                    .filter(|c| c.kind == "bore" && c.arc_deg >= 175.0)
+                    .collect();
+                let frame = BlueprintViewFrame {
+                    cam,
+                    vx: *vx,
+                    vy: *vy,
+                    vw: *vw,
+                    cx,
+                    cy,
+                    u_mid,
+                    v_mid,
+                    scale,
+                };
+                emit_view_feature_callouts(&mut svg, &bores, &frame, &opts.fit_callouts);
+            }
         }
     }
 
@@ -6841,6 +7883,11 @@ pub fn render_blueprint_svg_string_with_unit(
     let wt_str = if watertight { "WATERTIGHT (NM=0)" } else { "NON-MANIFOLD" };
     let esc_title = title.replace('&', "&amp;").replace('<', "&lt;");
     let version = env!("CARGO_PKG_VERSION");
+    let vol_str = if volume > 0.0 && volume < 0.01 {
+        format!("{volume:.3e}")
+    } else {
+        format!("{volume:.4}")
+    };
     let _ = write!(
         svg,
         r##"<g font-family="ui-monospace, Menlo, monospace">
@@ -6850,15 +7897,302 @@ pub fn render_blueprint_svg_string_with_unit(
 <text x="628" y="815" font-size="14" font-weight="700" fill="#0f172a">PART: {esc_title}</text>
 <text x="1158" y="815" text-anchor="end" font-size="12" font-weight="700" fill="#2563eb">SCULTA v{version} CAD</text>
 <text x="628" y="844" font-size="11" fill="#334155">SIZE: {:.3} x {:.3} x {:.3} {unit_sym}</text>
-<text x="628" y="861" font-size="11" fill="#334155">VOL:  {:.4} {unit_sym}^3  |  GENUS: {}</text>
+<text x="628" y="861" font-size="11" fill="#334155">VOL:  {vol_str} {unit_sym}^3  |  GENUS: {}</text>
 <text x="912" y="844" font-size="11" fill="#334155">MESH: V={} F={}</text>
 <text x="912" y="861" font-size="11" font-weight="700" fill="#059669">{wt_str}</text>
 </g>
 </svg>
 "##,
-        sz.x, sz.y, sz.z, volume, genus, mesh.verts.len(), mesh.faces.len()
+        sz.x, sz.y, sz.z, genus, mesh.verts.len(), mesh.faces.len()
     );
     Ok(svg)
+}
+
+type EdgeSegments = Vec<(Vec3, Vec3)>;
+
+/// Exact analytic orthographic hidden-line removal (#146): clips each 3D edge against all mesh
+/// triangles in 2D projected space using exact linear depth-interval subtraction and a 32x32
+/// spatial grid, returning `(visible_segments, hidden_segments)`.
+fn clip_edges_hlr(
+    mesh: &PolyMesh,
+    cam: &OrthoCam,
+    edges: &[(Vec3, Vec3)],
+) -> (EdgeSegments, EdgeSegments) {
+    if edges.is_empty() || mesh.faces.is_empty() || mesh.faces.len() > 100_000 {
+        return (edges.to_vec(), Vec::new());
+    }
+    let mut proj_v: Vec<[f64; 3]> = Vec::with_capacity(mesh.verts.len());
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &mesh.verts {
+        let u = p.dot(cam.right);
+        let v = p.dot(cam.up);
+        let d = p.dot(cam.fwd);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+        d_min = d_min.min(d);
+        d_max = d_max.max(d);
+        proj_v.push([u, v, d]);
+    }
+    let u_span = (u_max - u_min).max(1e-6);
+    let v_span = (v_max - v_min).max(1e-6);
+    let d_span = (d_max - d_min).max(1e-6);
+    let area_eps = 1e-12 * u_span * v_span;
+    let z_eps = (1e-4 * d_span).max(1e-7);
+
+    struct HlrTri {
+        p: [[f64; 2]; 3],
+        z0: f64,
+        dz_du: f64,
+        dz_dv: f64,
+        u_min: f64,
+        u_max: f64,
+        v_min: f64,
+        v_max: f64,
+        z_min: f64,
+    }
+
+    let mut tris: Vec<HlrTri> = Vec::with_capacity(mesh.faces.len() * 2);
+    for fi in 0..mesh.faces.len() {
+        for [i0, i1, i2] in mesh.triangulate_face(fi) {
+            let a = proj_v[i0];
+            let mut b = proj_v[i1];
+            let mut c = proj_v[i2];
+            let mut e1 = [b[0] - a[0], b[1] - a[1]];
+            let mut e2 = [c[0] - a[0], c[1] - a[1]];
+            let mut area2 = e1[0] * e2[1] - e1[1] * e2[0];
+            if area2.abs() <= area_eps {
+                continue;
+            }
+            if area2 < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+                std::mem::swap(&mut e1, &mut e2);
+                area2 = -area2;
+            }
+            let inv_a = 1.0 / area2;
+            let dz1 = b[2] - a[2];
+            let dz2 = c[2] - a[2];
+            let dz_du = (dz1 * e2[1] - dz2 * e1[1]) * inv_a;
+            let dz_dv = (-dz1 * e2[0] + dz2 * e1[0]) * inv_a;
+            tris.push(HlrTri {
+                p: [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]],
+                z0: a[2],
+                dz_du,
+                dz_dv,
+                u_min: a[0].min(b[0]).min(c[0]),
+                u_max: a[0].max(b[0]).max(c[0]),
+                v_min: a[1].min(b[1]).min(c[1]),
+                v_max: a[1].max(b[1]).max(c[1]),
+                z_min: a[2].min(b[2]).min(c[2]),
+            });
+        }
+    }
+    if tris.is_empty() {
+        return (edges.to_vec(), Vec::new());
+    }
+    // Visit triangles nearest first so each cell stops as soon as triangles lie behind
+    // the edge and fully occluded edges exit early (preserving exact interval unions).
+    tris.sort_unstable_by(|a, b| a.z_min.total_cmp(&b.z_min));
+
+    const GRID: usize = 32;
+    let inv_u = (GRID as f64) / u_span;
+    let inv_v = (GRID as f64) / v_span;
+    let cell_u =
+        |u: f64| (((u - u_min) * inv_u).floor() as isize).clamp(0, (GRID - 1) as isize) as usize;
+    let cell_v =
+        |v: f64| (((v - v_min) * inv_v).floor() as isize).clamp(0, (GRID - 1) as isize) as usize;
+    let mut cells: Vec<Vec<u32>> = vec![Vec::new(); GRID * GRID];
+    for (ti, t) in tris.iter().enumerate() {
+        let cu0 = cell_u(t.u_min);
+        let cu1 = cell_u(t.u_max);
+        let cv0 = cell_v(t.v_min);
+        let cv1 = cell_v(t.v_max);
+        for cy in cv0..=cv1 {
+            let row = cy * GRID;
+            for cx in cu0..=cu1 {
+                cells[row + cx].push(ti as u32);
+            }
+        }
+    }
+
+    let mut seen: Vec<u32> = vec![0; tris.len()];
+    let mut stamp: u32 = 0;
+    let mut occluded: Vec<(f64, f64)> = Vec::with_capacity(16);
+    let mut exact_cover: Vec<(f64, f64)> = Vec::with_capacity(8);
+    let mut visible_out: Vec<(Vec3, Vec3)> = Vec::with_capacity(edges.len());
+    let mut hidden_out: Vec<(Vec3, Vec3)> = Vec::new();
+
+    for &(a3, b3) in edges {
+        let pa = [a3.dot(cam.right), a3.dot(cam.up), a3.dot(cam.fwd)];
+        let pb = [b3.dot(cam.right), b3.dot(cam.up), b3.dot(cam.fwd)];
+        let du = pb[0] - pa[0];
+        let dv = pb[1] - pa[1];
+        let dd = pb[2] - pa[2];
+        if du * du + dv * dv <= 1e-18 {
+            continue;
+        }
+        let eu_min = pa[0].min(pb[0]);
+        let eu_max = pa[0].max(pb[0]);
+        let ev_min = pa[1].min(pb[1]);
+        let ev_max = pa[1].max(pb[1]);
+        let ez_max = pa[2].max(pb[2]);
+
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            seen.fill(0);
+            stamp = 1;
+        }
+        occluded.clear();
+        exact_cover.clear();
+
+        let cu0 = cell_u(eu_min);
+        let cu1 = cell_u(eu_max);
+        let cv0 = cell_v(ev_min);
+        let cv1 = cell_v(ev_max);
+        'cells: for cy in cv0..=cv1 {
+            let row = cy * GRID;
+            for cx in cu0..=cu1 {
+                for &ti_u32 in &cells[row + cx] {
+                    let ti = ti_u32 as usize;
+                    if seen[ti] == stamp {
+                        continue;
+                    }
+                    seen[ti] = stamp;
+                    let t = &tris[ti];
+                    // Triangles inside each cell are ordered by ascending `z_min`.
+                    if t.z_min >= ez_max - z_eps {
+                        break;
+                    }
+                    if t.u_max < eu_min
+                        || t.u_min > eu_max
+                        || t.v_max < ev_min
+                        || t.v_min > ev_max
+                    {
+                        continue;
+                    }
+                    // 2D Cyrus-Beck clip of segment pa -> pb against CCW triangle t.p.
+                    let mut t_lo = 0.0f64;
+                    let mut t_hi = 1.0f64;
+                    let mut outside = false;
+                    for k in 0..3 {
+                        let q0 = t.p[k];
+                        let q1 = t.p[(k + 1) % 3];
+                        let nx = -(q1[1] - q0[1]);
+                        let ny = q1[0] - q0[0];
+                        let num = (pa[0] - q0[0]) * nx + (pa[1] - q0[1]) * ny;
+                        let den = du * nx + dv * ny;
+                        if den.abs() <= 1e-14 {
+                            if num < -1e-12 {
+                                outside = true;
+                                break;
+                            }
+                        } else {
+                            let th = -num / den;
+                            if den > 0.0 {
+                                t_lo = t_lo.max(th);
+                            } else {
+                                t_hi = t_hi.min(th);
+                            }
+                            if t_lo >= t_hi - 1e-7 {
+                                outside = true;
+                                break;
+                            }
+                        }
+                    }
+                    if outside || t_lo >= t_hi - 1e-7 {
+                        continue;
+                    }
+                    // Linear depth difference dz(t) = z_edge(t) - z_tri(u(t), v(t)) > z_eps => occluded.
+                    let dz_at = |s: f64| -> f64 {
+                        let u = pa[0] + s * du;
+                        let v = pa[1] + s * dv;
+                        let ze = pa[2] + s * dd;
+                        let zt = t.z0 + t.dz_du * (u - t.p[0][0]) + t.dz_dv * (v - t.p[0][1]);
+                        ze - zt
+                    };
+                    let dz0 = dz_at(t_lo);
+                    let dz1 = dz_at(t_hi);
+                    let interval = if dz0 > z_eps && dz1 > z_eps {
+                        Some((t_lo, t_hi))
+                    } else if dz0 > z_eps && dz1 <= z_eps {
+                        let tc = t_lo + (t_hi - t_lo) * ((dz0 - z_eps) / (dz0 - dz1));
+                        (tc > t_lo + 1e-7).then_some((t_lo, tc))
+                    } else if dz0 <= z_eps && dz1 > z_eps {
+                        let tc = t_lo + (t_hi - t_lo) * ((z_eps - dz0) / (dz1 - dz0));
+                        (t_hi > tc + 1e-7).then_some((tc, t_hi))
+                    } else {
+                        None
+                    };
+                    if let Some((s, e)) = interval {
+                        occluded.push((s, e));
+                        // Track exact disjoint union of intervals in [0, 1]; once the exact union
+                        // reaches [0.0, 1.0], no later interval can alter the merged [0.0, 1.0] span.
+                        if s <= 0.0 && e >= 1.0 {
+                            exact_cover.clear();
+                            exact_cover.push((0.0, 1.0));
+                            break 'cells;
+                        }
+                        let mut ns = s;
+                        let mut ne = e;
+                        let mut pos = 0usize;
+                        while pos < exact_cover.len() && exact_cover[pos].1 < ns {
+                            pos += 1;
+                        }
+                        let mut end = pos;
+                        while end < exact_cover.len() && exact_cover[end].0 <= ne {
+                            ns = ns.min(exact_cover[end].0);
+                            ne = ne.max(exact_cover[end].1);
+                            end += 1;
+                        }
+                        exact_cover.splice(pos..end, std::iter::once((ns, ne)));
+                        if exact_cover.len() == 1
+                            && exact_cover[0].0 <= 0.0
+                            && exact_cover[0].1 >= 1.0
+                        {
+                            break 'cells;
+                        }
+                    }
+                }
+            }
+        }
+
+        if occluded.is_empty() {
+            visible_out.push((a3, b3));
+            continue;
+        }
+        occluded.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        let mut cur = 0.0f64;
+        let mut m_start = occluded[0].0;
+        let mut m_end = occluded[0].1;
+        for &(s, e) in occluded.iter().skip(1) {
+            if s <= m_end + 1e-5 {
+                m_end = m_end.max(e);
+            } else {
+                if m_start > cur + 1e-5 {
+                    visible_out.push((a3.lerp(b3, cur), a3.lerp(b3, m_start)));
+                }
+                if m_end > m_start + 1e-5 {
+                    hidden_out.push((a3.lerp(b3, m_start), a3.lerp(b3, m_end)));
+                }
+                cur = m_end;
+                m_start = s;
+                m_end = e;
+            }
+        }
+        if m_start > cur + 1e-5 {
+            visible_out.push((a3.lerp(b3, cur), a3.lerp(b3, m_start)));
+        }
+        if m_end > m_start + 1e-5 {
+            hidden_out.push((a3.lerp(b3, m_start), a3.lerp(b3, m_end)));
+        }
+        if 1.0 > m_end + 1e-5 {
+            visible_out.push((a3.lerp(b3, m_end), b3));
+        }
+    }
+    (visible_out, hidden_out)
 }
 
 /// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk (in metres).
@@ -6874,13 +8208,266 @@ pub fn write_blueprint_svg_with_unit(
     path: &Path,
     unit: crate::units::Unit,
 ) -> Result<(), String> {
-    let svg = render_blueprint_svg_string_with_unit(mesh, title, unit)?;
+    write_blueprint_svg_with_options(mesh, title, path, unit, &BlueprintOptions::default())
+}
+
+/// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk,
+/// labeling dimensions and volume with `unit` and optional bore/bolt-circle callouts.
+pub fn write_blueprint_svg_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    path: &Path,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<(), String> {
+    let svg = render_blueprint_svg_string_with_options(mesh, title, unit, opts)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut bw = BufWriter::new(f);
     bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
     bw.flush().map_err(|e| e.to_string())
 }
 
+/// Export a crisp vector A4-landscape PDF 1.4 technical blueprint (#338), reusing the exact
+/// orthographic + isometric view, hidden-line, dimension, and callout geometry of the SVG engine.
+pub fn render_blueprint_pdf_bytes_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<Vec<u8>, String> {
+    let svg = render_blueprint_svg_string_with_options(mesh, title, unit, opts)?;
+    Ok(svg_blueprint_to_pdf_bytes(&svg))
+}
+
+/// Write a crisp vector PDF 1.4 technical blueprint to disk (#338).
+pub fn write_blueprint_pdf_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    path: &Path,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<(), String> {
+    let pdf = render_blueprint_pdf_bytes_with_options(mesh, title, unit, opts)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut bw = BufWriter::new(f);
+    bw.write_all(&pdf).map_err(|e| e.to_string())?;
+    bw.flush().map_err(|e| e.to_string())
+}
+
+fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
+    // Map Sculta's 1200x900 SVG coordinate space onto A4 landscape (842 x 595 pt) with clean margins.
+    let page_w = 842.0_f64;
+    let page_h = 595.0_f64;
+    let margin = 18.0_f64;
+    let scale = ((page_w - 2.0 * margin) / 1200.0).min((page_h - 2.0 * margin) / 900.0);
+    let ox = 0.5 * (page_w - 1200.0 * scale);
+    let oy = 0.5 * (page_h - 900.0 * scale);
+    let tx = |x: f64| ox + x * scale;
+    let ty = |y: f64| page_h - (oy + y * scale);
+
+    let parse_attr = |tag: &str, name: &str| -> Option<String> {
+        let needle = format!("{name}=\"");
+        let start = tag.find(&needle)? + needle.len();
+        let rest = &tag[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    };
+    let parse_f = |tag: &str, name: &str| -> Option<f64> {
+        parse_attr(tag, name)?.trim().parse::<f64>().ok()
+    };
+    let parse_rgb = |hex: &str| -> (f64, f64, f64) {
+        let s = hex.trim().trim_start_matches('#');
+        if s.len() == 6 {
+            let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(20) as f64 / 255.0;
+            let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(25) as f64 / 255.0;
+            let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(35) as f64 / 255.0;
+            (r, g, b)
+        } else {
+            (0.08, 0.12, 0.18)
+        }
+    };
+    let pdf_escape = |s: &str| -> String {
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)")
+    };
+
+    let mut stream = String::with_capacity(svg.len());
+    stream.push_str("1 1 1 rg 0 0 842 595 re f\n");
+    let mut pos = 0usize;
+    while let Some(lt) = svg[pos..].find('<') {
+        let abs_lt = pos + lt;
+        let Some(gt) = svg[abs_lt..].find('>') else { break };
+        let tag = &svg[abs_lt..=abs_lt + gt];
+        pos = abs_lt + gt + 1;
+
+        if tag.starts_with("<line ") {
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                parse_f(tag, "x1"),
+                parse_f(tag, "y1"),
+                parse_f(tag, "x2"),
+                parse_f(tag, "y2"),
+            ) {
+                let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
+                let (r, g, b) = parse_attr(tag, "stroke")
+                    .as_deref()
+                    .map_or((0.1, 0.1, 0.1), parse_rgb);
+                let dashed = tag.contains("stroke-dasharray=");
+                if dashed {
+                    stream.push_str("[3 2] 0 d ");
+                } else {
+                    stream.push_str("[] 0 d ");
+                }
+                stream.push_str(&format!(
+                    "{r:.3} {g:.3} {b:.3} RG {sw:.2} w {:.2} {:.2} m {:.2} {:.2} l S\n",
+                    tx(x1),
+                    ty(y1),
+                    tx(x2),
+                    ty(y2)
+                ));
+            }
+        } else if tag.starts_with("<rect ") {
+            if let (Some(x), Some(y), Some(w), Some(h)) = (
+                parse_f(tag, "x"),
+                parse_f(tag, "y"),
+                parse_f(tag, "width"),
+                parse_f(tag, "height"),
+            ) {
+                let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
+                let rx = tx(x);
+                let ry = ty(y + h);
+                let rw = w * scale;
+                let rh = h * scale;
+                if let Some(fill) = parse_attr(tag, "fill") {
+                    if fill != "none" {
+                        let (r, g, b) = parse_rgb(&fill);
+                        stream.push_str(&format!(
+                            "{r:.3} {g:.3} {b:.3} rg {rx:.2} {ry:.2} {rw:.2} {rh:.2} re f\n"
+                        ));
+                    }
+                }
+                if let Some(stroke) = parse_attr(tag, "stroke") {
+                    if stroke != "none" {
+                        let (r, g, b) = parse_rgb(&stroke);
+                        stream.push_str(&format!(
+                            "[] 0 d {r:.3} {g:.3} {b:.3} RG {sw:.2} w {rx:.2} {ry:.2} {rw:.2} {rh:.2} re S\n"
+                        ));
+                    }
+                }
+            }
+        } else if tag.starts_with("<polyline ") {
+            if let Some(pts_str) = parse_attr(tag, "points") {
+                let pts: Vec<(f64, f64)> = pts_str
+                    .split_whitespace()
+                    .filter_map(|pair| {
+                        let (a, b) = pair.split_once(',')?;
+                        Some((a.parse::<f64>().ok()?, b.parse::<f64>().ok()?))
+                    })
+                    .collect();
+                if pts.len() >= 2 {
+                    let sw = parse_f(tag, "stroke-width").unwrap_or(1.0) * scale;
+                    let (r, g, b) = parse_attr(tag, "stroke")
+                        .as_deref()
+                        .map_or((0.15, 0.39, 0.92), parse_rgb);
+                    stream.push_str(&format!(
+                        "[] 0 d {r:.3} {g:.3} {b:.3} RG {sw:.2} w {:.2} {:.2} m",
+                        tx(pts[0].0),
+                        ty(pts[0].1)
+                    ));
+                    for &(px, py) in &pts[1..] {
+                        stream.push_str(&format!(" {:.2} {:.2} l", tx(px), ty(py)));
+                    }
+                    stream.push_str(" S\n");
+                }
+            }
+        } else if tag.starts_with("<circle ") {
+            if let (Some(cx), Some(cy), Some(rad)) = (
+                parse_f(tag, "cx"),
+                parse_f(tag, "cy"),
+                parse_f(tag, "r"),
+            ) {
+                let sw = parse_f(tag, "stroke-width").unwrap_or(0.9) * scale;
+                let (r, g, b) = parse_attr(tag, "stroke")
+                    .as_deref()
+                    .map_or((0.15, 0.39, 0.92), parse_rgb);
+                let segs = 36usize;
+                let dash = if tag.contains("stroke-dasharray=") {
+                    "[4 2] 0 d "
+                } else {
+                    "[] 0 d "
+                };
+                stream.push_str(&format!("{dash}{r:.3} {g:.3} {b:.3} RG {sw:.2} w"));
+                for i in 0..=segs {
+                    let a = 2.0 * std::f64::consts::PI * (i as f64) / (segs as f64);
+                    let px = tx(cx + rad * a.cos());
+                    let py = ty(cy + rad * a.sin());
+                    let op = if i == 0 { "m" } else { "l" };
+                    stream.push_str(&format!(" {px:.2} {py:.2} {op}"));
+                }
+                stream.push_str(" S\n");
+            }
+        } else if tag.starts_with("<text ") {
+            if let (Some(x), Some(y)) = (parse_f(tag, "x"), parse_f(tag, "y")) {
+                if let Some(end_rel) = svg[pos..].find("</text>") {
+                    let body = pdf_escape(svg[pos..pos + end_rel].trim());
+                    pos += end_rel + 7;
+                    if !body.is_empty() {
+                        let fs = (parse_f(tag, "font-size").unwrap_or(11.0) * scale).clamp(5.0, 24.0);
+                        let (r, g, b) = parse_attr(tag, "fill")
+                            .as_deref()
+                            .map_or((0.1, 0.1, 0.15), parse_rgb);
+                        let anchor_shift = match parse_attr(tag, "text-anchor").as_deref() {
+                            Some("middle") => -(body.len() as f64) * fs * 0.27,
+                            Some("end") => -(body.len() as f64) * fs * 0.54,
+                            _ => 0.0,
+                        };
+                        stream.push_str(&format!(
+                            "BT {r:.3} {g:.3} {b:.3} rg /F1 {fs:.2} Tf {:.2} {:.2} Td ({body}) Tj ET\n",
+                            tx(x) + anchor_shift,
+                            ty(y)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let stream_bytes = stream.as_bytes();
+    let mut pdf = Vec::with_capacity(stream_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = [0usize; 6];
+
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets[3] = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 595] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+    );
+    offsets[4] = pdf.len();
+    pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    );
+    offsets[5] = pdf.len();
+    pdf.extend_from_slice(format!("5 0 obj\n<< /Length {} >>\nstream\n", stream_bytes.len()).as_bytes());
+    pdf.extend_from_slice(stream_bytes);
+    pdf.extend_from_slice(b"endstream\nendobj\n");
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for &off in &offsets[1..6] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
 #[cfg(test)]
 mod camera_tests {
     use super::*;
@@ -6926,7 +8513,7 @@ mod camera_tests {
         mesh.append_mesh(&glass);
 
         for (view, hide_labels) in [("iso", false), ("quad", false), ("quad", true)] {
-            let opts = PreviewOptions { transparent: true, hide_labels };
+            let opts = PreviewOptions { transparent: true, hide_labels, ..PreviewOptions::default() };
             RENDER_POOL.with(|pool| {
                 let mut fb = pool.borrow_mut();
                 fb.rgb.fill(0);
@@ -6953,22 +8540,29 @@ mod camera_tests {
 
         // Exercise dirty-rect reset across opaque/transparent, iso/quad, labels/no-labels,
         // JPEG/PNG, large->small transitions, and resolution changes.
+        let po = |transparent, hide_labels| PreviewOptions {
+            transparent,
+            hide_labels,
+            ..PreviewOptions::default()
+        };
         let sequence = [
-            (&big, 256usize, "quad", PreviewOptions { transparent: false, hide_labels: false }),
-            (&small, 256, "iso", PreviewOptions { transparent: false, hide_labels: true }),
-            (&big, 256, "quad", PreviewOptions { transparent: true, hide_labels: false }),
-            (&small, 256, "iso", PreviewOptions { transparent: true, hide_labels: true }),
-            (&small, 256, "quad", PreviewOptions { transparent: false, hide_labels: false }),
-            (&big, 512, "iso", PreviewOptions { transparent: false, hide_labels: false }),
-            (&small, 512, "iso", PreviewOptions { transparent: false, hide_labels: false }),
-            (&big, 512, "iso", PreviewOptions { transparent: true, hide_labels: false }),
-            (&small, 512, "iso", PreviewOptions { transparent: true, hide_labels: false }),
-            (&big, 512, "quad", PreviewOptions { transparent: true, hide_labels: true }),
-            (&small, 512, "quad", PreviewOptions { transparent: false, hide_labels: false }),
-            (&small, 512, "quad", PreviewOptions { transparent: true, hide_labels: false }),
-            (&small, 512, "quad", PreviewOptions { transparent: false, hide_labels: true }),
-            (&big, 512, "quad", PreviewOptions { transparent: false, hide_labels: false }),
-            (&big, 192, "iso", PreviewOptions { transparent: false, hide_labels: false }),
+            (&big, 256usize, "quad", po(false, false)),
+            (&small, 256, "iso", po(false, true)),
+            (&big, 256, "quad", po(true, false)),
+            // Direct transparent resolution growth (128x128 -> 256x256 per panel) must clear prior alpha.
+            (&small, 512, "quad", po(true, false)),
+            (&small, 256, "iso", po(true, true)),
+            (&small, 256, "quad", po(false, false)),
+            (&big, 512, "iso", po(false, false)),
+            (&small, 512, "iso", po(false, false)),
+            (&big, 512, "iso", po(true, false)),
+            (&small, 512, "iso", po(true, false)),
+            (&big, 512, "quad", po(true, true)),
+            (&small, 512, "quad", po(false, false)),
+            (&small, 512, "quad", po(true, false)),
+            (&small, 512, "quad", po(false, true)),
+            (&big, 512, "quad", po(false, false)),
+            (&big, 192, "iso", po(false, false)),
         ];
 
         for &(m, sz, view, opts) in &sequence {
@@ -7008,7 +8602,8 @@ mod camera_tests {
     fn triple_literal_deflate_matches_scalar_reference() {
         // Exercise literal runs of lengths 0..12 followed by RLE (zero & non-zero) and prev-row matches.
         let stride = 310usize;
-        let row_dist = Some(fixed_distance(stride));
+        let row_dist_val = fixed_distance(stride);
+        let row_dist = Some(row_dist_val);
         let run_dist = fixed_distance(1);
         let mut prev = vec![0u8; stride + 1];
         let mut cur = vec![0u8; stride + 1];
@@ -7034,9 +8629,7 @@ mod camera_tests {
                     }
                 }
                 _ => {
-                    for k in 0..6 {
-                        cur[pos + k] = prev[pos + k];
-                    }
+                    cur[pos..pos + 6].copy_from_slice(&prev[pos..pos + 6]);
                 }
             }
         }
@@ -7068,7 +8661,7 @@ mod camera_tests {
             if cur[i..i + 3] == prev[i..i + 3] {
                 let end = row_end.min(i + 258);
                 let len = 3 + match_tail(&cur[i + 3..end], &prev[i + 3..end]);
-                rb.write_match(len, row_dist.unwrap());
+                rb.write_match(len, row_dist_val);
                 i += len;
                 continue;
             }
@@ -7208,7 +8801,11 @@ mod camera_tests {
         for size in [256usize, 512, 1024] {
             for transparent in [false, true] {
                 for hide_labels in [false, true] {
-                    let opts = PreviewOptions { transparent, hide_labels };
+                    let opts = PreviewOptions {
+                        transparent,
+                        hide_labels,
+                        ..PreviewOptions::default()
+                    };
                     // Prime ISO -> quad -> quad transitions to verify dirty-state handoff.
                     quad_pool::FORCE_SEQ_QUAD.with(|f| f.set(true));
                     let _ = render_view(&parts, size, "iso", opts, PreviewFormat::Png).unwrap();
@@ -7329,7 +8926,8 @@ mod camera_tests {
         // 2. Small `<= 6x6` Gouraud triangles (1..6 px wide/tall, horizontal edges, sub-pixel misses,
         //    occluded depth rejections, and mixed widths) match `raster_tri_gouraud_wide` byte-for-byte.
         let vp = (0, 0, 32, 32);
-        let tris: &[([f32; 3], [f32; 3], [f32; 3], [[f32; 3]; 3])] = &[
+        type SmallTriSpec = ([f32; 3], [f32; 3], [f32; 3], [[f32; 3]; 3]);
+        let tris: &[SmallTriSpec] = &[
             ([4.2, 4.1, 0.5], [9.7, 5.3, 0.3], [6.4, 9.8, 0.7], [[200.0, 80.0, 40.0], [50.0, 190.0, 90.0], [80.0, 60.0, 230.0]]),
             ([12.1, 12.1, 0.4], [14.8, 12.1, 0.45], [13.4, 15.6, 0.35], [[255.0, 10.0, 20.0], [10.0, 255.0, 20.0], [20.0, 10.0, 255.0]]),
             ([20.2, 20.3, 0.2], [20.4, 20.35, 0.2], [20.3, 20.45, 0.2], [[120.0, 120.0, 120.0]; 3]),
@@ -7356,5 +8954,42 @@ mod camera_tests {
         }
         assert_eq!(fb_fast.rgb, fb_wide.rgb);
         assert_eq!(fb_fast.zbuf, fb_wide.zbuf);
+    }
+
+    #[test]
+    fn flat_shading_matches_smooth_key_light_falloff_on_away_faces() {
+        let mut flat = crate::primitives::make_sphere(1.0, 16, 8, 1);
+        flat.materials.push(crate::mesh::Material {
+            name: "w".into(),
+            color: [0.8, 0.8, 0.8, 1.0],
+            ..Default::default()
+        });
+        flat.smooth_angle_deg = Some(0.0);
+
+        let mut smooth = flat.clone();
+        smooth.smooth_angle_deg = Some(180.0);
+
+        let sample_px = |mesh: &PolyMesh, x: usize, y: usize| -> [u8; 3] {
+            render_view_png_bytes(mesh, 512, "front").expect("render sphere");
+            RENDER_POOL.with(|pool| {
+                let fb = pool.borrow();
+                let idx = (y * fb.w + x) * 3;
+                [fb.rgb[idx], fb.rgb[idx + 1], fb.rgb[idx + 2]]
+            })
+        };
+
+        // Lower-left facet faces away from key_dir; upper-right facet faces key_dir.
+        let flat_away = sample_px(&flat, 88, 382);
+        let smooth_away = sample_px(&smooth, 88, 382);
+        let flat_lit = sample_px(&flat, 340, 180);
+
+        assert!(
+            flat_away[0] < flat_lit[0] - 80,
+            "flat away pixel {flat_away:?} should be much darker than key-lit pixel {flat_lit:?}"
+        );
+        assert!(
+            flat_away[0].abs_diff(smooth_away[0]) <= 15,
+            "flat away pixel {flat_away:?} should match smooth away pixel {smooth_away:?} without .abs() brightening"
+        );
     }
 }

@@ -1,4 +1,10 @@
-use sculta_core::{math::Vec3, primitives::make_box, spatial::clearance, PolyMesh};
+use sculta_core::{
+    boolean::{boolean_op, BoolOp},
+    math::Vec3,
+    primitives::{make_box, make_cylinder, make_pipe},
+    spatial::{clearance, clearance_analytic, ClearanceSource},
+    PolyMesh,
+};
 
 fn bar(x: f64, y: f64, z: f64, at: Vec3) -> PolyMesh {
     let mut mesh = make_box(x, y, z, 0);
@@ -137,4 +143,111 @@ fn translated_boxes_agree_with_analytical_distance() {
             }
         }
     }
+}
+
+#[test]
+fn issue_813_analytic_coaxial_clearance_is_rotation_and_segs_invariant() {
+    let bore_r = 10.0_f64; // Ø20 mm bore
+    let shaft_r = 9.9965_f64; // Ø19.993 mm shaft -> true radial gap = 0.0035 mm
+    let expected_gap = 0.0035_f64;
+
+    for segs in [16usize, 32, 64, 128] {
+        let plate = make_box(40.0, 40.0, 10.0, 1);
+        let cutter = make_cylinder(bore_r, 20.0, segs, 2);
+        let bore_part = boolean_op(&plate, &cutter, BoolOp::Difference, None, 10).unwrap();
+
+        // Every 0.25° step from 0° to 11.25° (46 angles).
+        for step in 0..=45 {
+            let deg = (step as f64) * 0.25;
+            let mut shaft = make_cylinder(shaft_r, 20.0, segs, 3);
+            shaft.rotate_deg(0.0, 0.0, deg);
+
+            for (a, b) in [(&bore_part, &shaft), (&shaft, &bore_part)] {
+                let rep = clearance_analytic(a, b);
+                assert_eq!(
+                    rep.source,
+                    ClearanceSource::Analytic,
+                    "segs={segs} deg={deg}: expected Analytic source"
+                );
+                assert!(!rep.intersecting, "segs={segs} deg={deg}: must not intersect");
+                assert!(!rep.flush_contact, "segs={segs} deg={deg}: must not be flush");
+                assert!(
+                    (rep.min_distance - expected_gap).abs() <= 1e-9,
+                    "segs={segs} deg={deg}: min_distance={} != {expected_gap}",
+                    rep.min_distance
+                );
+                assert!(
+                    (rep.radius_diff.unwrap() - expected_gap).abs() <= 1e-9,
+                    "segs={segs} deg={deg}: radius_diff={:?}",
+                    rep.radius_diff
+                );
+                assert!(
+                    rep.axis_offset.unwrap().abs() <= 1e-9,
+                    "segs={segs} deg={deg}: axis_offset={:?}",
+                    rep.axis_offset
+                );
+            }
+        }
+    }
+
+    // Confirm mesh clearance() remains unchanged (still reports INTERSECTING at 5.625° with segs=32).
+    let plate32 = make_box(40.0, 40.0, 10.0, 1);
+    let bore32 = boolean_op(&plate32, &make_cylinder(bore_r, 20.0, 32, 2), BoolOp::Difference, None, 11)
+        .unwrap();
+    let mut shaft32 = make_cylinder(shaft_r, 20.0, 32, 3);
+    shaft32.rotate_deg(0.0, 0.0, 5.625);
+    let mesh_rep = clearance(&bore32, &shaft32);
+    assert!(
+        mesh_rep.intersecting,
+        "mesh clearance() behavior at segs=32 5.625° must stay unchanged"
+    );
+}
+
+#[test]
+fn analytic_clearance_reports_eccentricity_interference_shielding_and_mesh_fallback() {
+    let bore_part = boolean_op(
+        &make_box(40.0, 40.0, 10.0, 1),
+        &make_cylinder(10.0, 20.0, 32, 2),
+        BoolOp::Difference,
+        None,
+        12,
+    )
+    .unwrap();
+
+    // 1. Eccentric shaft offset by 0.001 mm -> min_distance = 0.0025 mm, axis_offset = 0.001 mm.
+    let mut eccentric = make_cylinder(9.9965, 20.0, 32, 3);
+    eccentric.translate(Vec3::new(0.001, 0.0, 0.0));
+    let ecc_rep = clearance_analytic(&bore_part, &eccentric);
+    assert_eq!(ecc_rep.source, ClearanceSource::Analytic);
+    assert!(!ecc_rep.intersecting);
+    assert!((ecc_rep.radius_diff.unwrap() - 0.0035).abs() <= 1e-9);
+    assert!((ecc_rep.axis_offset.unwrap() - 0.001).abs() <= 1e-9);
+    assert!((ecc_rep.min_distance - 0.0025).abs() <= 1e-9);
+
+    // 2. Interference fit (shaft R=10.005 > bore R=10.0).
+    let press_shaft = make_cylinder(10.005, 20.0, 32, 4);
+    let int_rep = clearance_analytic(&bore_part, &press_shaft);
+    assert_eq!(int_rep.source, ClearanceSource::Analytic);
+    assert!(int_rep.intersecting);
+    assert_eq!(int_rep.min_distance, 0.0);
+    assert!((int_rep.radius_diff.unwrap() - 0.005).abs() <= 1e-9);
+
+    // 3. Concentric pipe-in-pipe: must pick mating (housing bore R=10, shaft boss R=9.9965),
+    //    NOT the shielded (shaft bore R=5, housing boss R=24) pair.
+    let outer_pipe = make_pipe(24.0, 10.0, 8.0, 32, 5).unwrap();
+    let inner_pipe = make_pipe(9.9965, 5.0, 20.0, 32, 6).unwrap();
+    let pipe_rep = clearance_analytic(&outer_pipe, &inner_pipe);
+    assert_eq!(pipe_rep.source, ClearanceSource::Analytic);
+    assert!(!pipe_rep.intersecting);
+    assert!((pipe_rep.min_distance - 0.0035).abs() <= 1e-9);
+
+    // 4. Fallback to Mesh for non-cylindrical parts (two boxes).
+    let b1 = bar(10.0, 10.0, 10.0, Vec3::ZERO);
+    let b2 = bar(10.0, 10.0, 10.0, Vec3::new(12.5, 0.0, 0.0));
+    let mesh_fallback = clearance_analytic(&b1, &b2);
+    assert_eq!(mesh_fallback.source, ClearanceSource::Mesh);
+    assert!(mesh_fallback.radius_diff.is_none());
+    assert!(mesh_fallback.axis_offset.is_none());
+    assert!((mesh_fallback.min_distance - 2.5).abs() <= 1e-9);
+    assert!(mesh_fallback.summary("b1", "b2").contains("[mesh]"));
 }

@@ -366,7 +366,10 @@ pub(crate) fn eval_compact_inner(scene: &mut Scene, src: &str) -> Result<(), Str
         }
         stmts += 1;
         if scene.max_statements > 0 && stmts > scene.max_statements {
-            return Err(format!("script exceeds maximum statement limit ({})", scene.max_statements));
+            return Err(format!(
+                "script exceeds maximum statement limit ({}). Batch placements with '@' or split across multiple eval calls",
+                scene.max_statements
+            ));
         }
         // Normalize commas around '@' while keeping `r,z` pairs intact
         let normalized = stripped.replace(" ,", ",").replace(", ", " , ");

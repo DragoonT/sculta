@@ -354,3 +354,93 @@ fn vcolor_validation_errors() {
     assert!(op_vcolor(&cube, &VColorParams { ao: -0.1, ..Default::default() }).is_err());
     assert!(op_vcolor(&cube, &VColorParams { sun: Some(Vec3::ZERO), ..Default::default() }).is_err());
 }
+
+#[test]
+fn translucent_vcolor_emits_alpha_mode_blend_in_part_and_scene_glb() {
+    // 1. No explicit material: must synthesize a BLEND material so glTF viewers honor vertex alpha.
+    let no_mat = op_vcolor(
+        &make_box(1.0, 1.0, 1.0, 1),
+        &VColorParams {
+            color: Some([0.2, 0.6, 1.0, 0.25]),
+            ..Default::default()
+        },
+    )
+    .expect("translucent vcolor without material");
+    let glb_no_mat = write_glb_bytes(&no_mat, true).expect("export glb");
+    let doc_no_mat = parse_glb_json(&glb_no_mat);
+    let prim_no_mat = &doc_no_mat["meshes"][0]["primitives"][0];
+    let mat_idx = prim_no_mat["material"]
+        .as_u64()
+        .expect("translucent vcolor primitive must reference a material") as usize;
+    assert_eq!(
+        doc_no_mat["materials"][mat_idx]["alphaMode"].as_str(),
+        Some("BLEND")
+    );
+
+    // 2. Explicit opaque material + translucent vcolor: material must also get alphaMode = BLEND.
+    let mut with_opaque_mat = make_box(1.0, 1.0, 1.0, 2);
+    with_opaque_mat.materials.push(sculta_core::mesh::Material {
+        name: "white".into(),
+        color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    });
+    let with_opaque_mat = op_vcolor(
+        &with_opaque_mat,
+        &VColorParams {
+            color: Some([0.2, 0.6, 1.0, 0.25]),
+            ..Default::default()
+        },
+    )
+    .expect("translucent vcolor with opaque material");
+    let glb_with_mat = write_glb_bytes(&with_opaque_mat, true).expect("export glb");
+    let doc_with_mat = parse_glb_json(&glb_with_mat);
+    let mat_idx = doc_with_mat["meshes"][0]["primitives"][0]["material"]
+        .as_u64()
+        .expect("material index") as usize;
+    assert_eq!(
+        doc_with_mat["materials"][mat_idx]["alphaMode"].as_str(),
+        Some("BLEND")
+    );
+
+    // 3. Opaque vcolor must NOT emit BLEND or synthesize a material.
+    let opaque_vcol = op_vcolor(
+        &make_box(1.0, 1.0, 1.0, 3),
+        &VColorParams {
+            color: Some([0.2, 0.6, 1.0, 1.0]),
+            ..Default::default()
+        },
+    )
+    .expect("opaque vcolor");
+    let doc_opaque = parse_glb_json(&write_glb_bytes(&opaque_vcol, true).expect("export opaque"));
+    assert!(doc_opaque["meshes"][0]["primitives"][0]["material"].is_null());
+    assert!(doc_opaque["materials"].is_null());
+
+    // 4. Multi-part scene GLB: translucent vcolor parts (with and without mat) get BLEND, while
+    //    an opaque part sharing the same white material stays OPAQUE (no alphaMode).
+    let mut scene = Scene::new();
+    let mut plain_white = make_box(1.0, 1.0, 1.0, 4);
+    plain_white.materials.push(sculta_core::mesh::Material {
+        name: "white".into(),
+        color: [1.0, 1.0, 1.0, 1.0],
+        ..Default::default()
+    });
+    scene.set_part("no_mat_blend", no_mat).expect("set no_mat_blend");
+    scene
+        .set_part("mat_blend", with_opaque_mat)
+        .expect("set mat_blend");
+    scene
+        .set_part("mat_opaque", plain_white)
+        .expect("set mat_opaque");
+
+    let scene_doc = parse_glb_json(&scene.export_scene_glb_bytes(true).expect("scene glb"));
+    let mats = scene_doc["materials"].as_array().expect("scene materials");
+    let mut seen = std::collections::HashMap::new();
+    for m in scene_doc["meshes"].as_array().expect("scene meshes") {
+        let name = m["name"].as_str().expect("mesh name");
+        let mi = m["primitives"][0]["material"].as_u64().expect("mat idx") as usize;
+        seen.insert(name.to_string(), mats[mi]["alphaMode"].as_str().map(str::to_string));
+    }
+    assert_eq!(seen.get("no_mat_blend").and_then(|v| v.as_deref()), Some("BLEND"));
+    assert_eq!(seen.get("mat_blend").and_then(|v| v.as_deref()), Some("BLEND"));
+    assert_eq!(seen.get("mat_opaque").and_then(|v| v.as_deref()), None);
+}

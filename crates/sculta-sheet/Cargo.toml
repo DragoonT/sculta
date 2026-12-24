@@ -1,0 +1,21 @@
+[package]
+name = "sculta-sheet"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository.workspace = true
+description = "Opt-in pure-Rust sheet metal bend math, layered R12 DXF flat-pattern unfold, and analytic folded solid builder for Sculta"
+
+[[bin]]
+name = "sculta-sheet"
+path = "src/main.rs"
+
+[dependencies]
+sculta-core = { path = "../sculta-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.13"
+thiserror = "2.0"
+
+[lints]
+workspace = true

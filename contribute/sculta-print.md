@@ -1,9 +1,9 @@
 # `sculta-print`: Optional 3D Printing Addon Blueprint
 
-- **Status:** Tier 1 Shipped (`crates/sculta-print`, `research/`, `tests/e2e/`) — Tier 2/3 Help Wanted
+- **Status:** Tier 1 shipped (`crates/sculta-print`, `research/`, `tests/e2e/`). Feedback welcome on tiers 2 and 3.
 - **Target:** Opt-in workspace crate (`crates/sculta-print`, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `sculta` / `sculta.wasm`, `0 tokens` on core `sculta-mcp`
-- **Design Review:** Required before multi-PR implementation (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Design Review:** Required before phased implementation. Share feedback through [GitHub Issues](https://github.com/wrong-nebula/sculta/issues).
 
 > [!IMPORTANT]
 > **Zero-Bloat Guarantee:** `crates/sculta-print` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern as `sculta-server`). When not installed/enabled, it adds **`0 bytes`** to core `sculta` / `sculta-mcp` / `sculta.wasm` and **`0 tokens`** to `sculta-mcp`'s `<800`-token schema.

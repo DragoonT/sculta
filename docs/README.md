@@ -1,6 +1,6 @@
 # Sculta Documentation
 
-Sculta (`v0.4.6`) is a headless, pure-Rust 3D polyhedral modeling engine built for AI agents, edge runtimes, CI pipelines, and developers. It runs through a native CLI (`sculta`), a zero-dependency universal npm WASM package (`sculta` for Node.js, Cloudflare Workers, Edge, and browsers), an MCP stdio server (`sculta-mcp` / `sculta-mcp`), an opt-in HTTP microservice (`sculta-server`), and an offline Python sandbox kit (`sandbox/sculta.py`).
+Sculta (`v0.4.8`) is a headless, pure-Rust 3D polyhedral modeling engine built for AI agents, edge runtimes, CI pipelines, and developers. It runs through a native CLI (`sculta`), a zero-dependency universal npm WASM package (`sculta` for Node.js, Cloudflare Workers, Edge, and browsers), an MCP stdio server (`sculta-mcp` / `sculta-mcp`), an opt-in HTTP microservice (`sculta-server`), and an offline Python sandbox kit (`sandbox/sculta.py`).
 
 ```mermaid
 flowchart LR
@@ -55,7 +55,7 @@ flowchart LR
 These root files are packaged inside the `sculta` npm tarball and tuned for coding agents:
 
 - [`docs/agent-setup.md`](agent-setup.md): Self-contained interactive setup runbook for coding agents (with truncation guard and per-step checks).
-- [`SKILL.md`](../SKILL.md): Drop-in agent skill with five smoke-tested `Sculta-Pipe` recipes.
+- [`skills/sculta/SKILL.md`](../skills/sculta/SKILL.md): Drop-in agent skill with five smoke-tested `Sculta-Pipe` recipes.
 - [`AGENTS.md`](../AGENTS.md): Compact agent workflow rules and CLI/MCP invocation guide.
 - [`llms.txt`](../llms.txt): Self-contained machine-readable language cheat sheet and repository index.
 - [`grammar/sculta_pipe.gbnf`](../grammar/sculta_pipe.gbnf): Formal GBNF grammar for constrained local-LLM decoding.

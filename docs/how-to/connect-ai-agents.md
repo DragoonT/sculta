@@ -15,7 +15,7 @@ Add the following entry to your MCP client configuration (`.mcp.json` for Claude
   "mcpServers": {
     "sculta": {
       "command": "npx",
-      "args": ["-y", "-p", "sculta-3d", "sculta-mcp"]
+      "args": ["-y", "-p", "sculta-3d", "sculta-mcp", "--root", "/path/to/project"]
     }
   }
 }
@@ -29,7 +29,8 @@ If you built the native workspace (`cargo build --release`), point the client at
 {
   "mcpServers": {
     "sculta": {
-      "command": "/absolute/path/to/sculta/target/release/sculta-mcp"
+      "command": "/absolute/path/to/sculta/target/release/sculta-mcp",
+      "args": ["--root", "/path/to/project"]
     }
   }
 }
@@ -62,9 +63,9 @@ Expected result: two JSON-RPC response lines where `id: 2` lists `eval`, `inspec
 
 ## Option B: Drive Sculta from a shell-capable agent or VM (`boat.dev`, E2B, Modal)
 
-Agents with terminal access (Claude Code, Codex, `boat.dev`, E2B, Modal, Daytona) can use the drop-in [`SKILL.md`](../../SKILL.md) file directly with no MCP configuration:
+Agents with terminal access (Claude Code, Codex, `boat.dev`, E2B, Modal, Daytona) can use the drop-in [`skills/sculta/SKILL.md`](../../skills/sculta/SKILL.md) file directly with no MCP configuration:
 
-1. Copy [`SKILL.md`](../../SKILL.md) into your agent's skill directory (or keep it at the repository root).
+1. Install with `npx skills add wrong-nebula/sculta`, or copy [`skills/sculta/SKILL.md`](../../skills/sculta/SKILL.md) into your agent's skill directory.
 2. Instruct the agent to fetch the compiled language reference once with `npx sculta-3d spec` (or `sculta spec` natively) and run every script through `eval --strict`.
 3. Inspect the exit code in automation: `0` means valid geometry, `3` means strict invariant failure (`WT!=ok` or `NM>0`).
 

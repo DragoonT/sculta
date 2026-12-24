@@ -1,5 +1,5 @@
 > [!NOTE]
-> **Archived optimization log (`v0.2`–`v0.4`).** Some historical sizes, token counts, and early WASM symbol names (such as `eval_pipe_text`) have since evolved (current WASM C-ABI uses `sculta_session_*`). For current `v0.4.6` APIs and specs, see [docs/reference/apis.md](reference/apis.md).
+> **Archived optimization log (`v0.2`–`v0.4`).** Some historical sizes, token counts, and early WASM symbol names (such as `eval_pipe_text`) have since evolved (current WASM C-ABI uses `sculta_session_*`). For current `v0.4.7` APIs and specs, see [docs/reference/apis.md](reference/apis.md).
 
 # `sculta` v0.2 Autoresearch Hill-Climb & Universal Core Upgrade Log
 

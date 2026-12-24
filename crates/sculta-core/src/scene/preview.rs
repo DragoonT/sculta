@@ -200,6 +200,7 @@ mod tests {
         let options = PreviewOptions {
             transparent: true,
             hide_labels: true,
+            ..PreviewOptions::default()
         };
         assert_eq!(
             scene
@@ -255,6 +256,7 @@ mod tests {
         let options = PreviewOptions {
             transparent: true,
             hide_labels: true,
+            ..PreviewOptions::default()
         };
         assert_eq!(
             scene
@@ -472,7 +474,7 @@ mod tests {
         scene.checkpoint("orig");
         let original = compare(&scene, "quad");
         let id = Arc::as_ptr(scene.get_part("sphere").unwrap()) as usize;
-        let cache = scene.preview_cache.get().unwrap().clone();
+        let cache = Arc::clone(scene.preview_cache.get().unwrap());
         let normals = cache.0.lock().unwrap()[&id].normals.as_ptr();
 
         // A different number of preceding faces changes the sphere's corner offsets.

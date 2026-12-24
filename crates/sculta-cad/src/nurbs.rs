@@ -41,6 +41,9 @@ pub struct NurbsSurface {
     pub weights: Vec<Vec<f64>>,
 }
 
+/// Maximum supported NURBS degree (matches OpenCascade `Geom_BSplineSurface::MaxDegree`).
+pub const MAX_NURBS_DEGREE: usize = 25;
+
 impl NurbsSurface {
     /// Construct and validate a rational tensor-product NURBS surface.
     pub fn new(
@@ -63,9 +66,15 @@ impl NurbsSurface {
                 "NURBS control net must be rectangular with at least 2 columns in V".into(),
             ));
         }
-        if degree_u == 0 || degree_u >= nu || degree_v == 0 || degree_v >= nv {
+        if degree_u == 0
+            || degree_u >= nu
+            || degree_u > MAX_NURBS_DEGREE
+            || degree_v == 0
+            || degree_v >= nv
+            || degree_v > MAX_NURBS_DEGREE
+        {
             return Err(CadError::Nurbs(format!(
-                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv}"
+                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv} (max degree {MAX_NURBS_DEGREE})"
             )));
         }
         if knots_u.len() != nu + degree_u + 1 {
@@ -132,8 +141,39 @@ impl NurbsSurface {
         ctrl_pts: Vec<Vec<Vec3>>,
         weights: Option<Vec<Vec<f64>>>,
     ) -> Result<Self> {
-        let knots_u = expand_step_knots(mults_u, unique_knots_u)?;
-        let knots_v = expand_step_knots(mults_v, unique_knots_v)?;
+        let nu = ctrl_pts.len();
+        if nu < 2 {
+            return Err(CadError::Nurbs(
+                "NURBS surface requires at least 2 control rows in U".into(),
+            ));
+        }
+        let nv = ctrl_pts[0].len();
+        if nv < 2 || ctrl_pts.iter().any(|row| row.len() != nv) {
+            return Err(CadError::Nurbs(
+                "NURBS control net must be rectangular with at least 2 columns in V".into(),
+            ));
+        }
+        if degree_u == 0
+            || degree_u >= nu
+            || degree_u > MAX_NURBS_DEGREE
+            || degree_v == 0
+            || degree_v >= nv
+            || degree_v > MAX_NURBS_DEGREE
+        {
+            return Err(CadError::Nurbs(format!(
+                "invalid NURBS degrees ({degree_u}, {degree_v}) for control net {nu}×{nv} (max degree {MAX_NURBS_DEGREE})"
+            )));
+        }
+        let expected_u = nu
+            .checked_add(degree_u)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| CadError::Nurbs("NURBS U knot count overflow".into()))?;
+        let expected_v = nv
+            .checked_add(degree_v)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| CadError::Nurbs("NURBS V knot count overflow".into()))?;
+        let knots_u = expand_step_knots(mults_u, unique_knots_u, expected_u)?;
+        let knots_v = expand_step_knots(mults_v, unique_knots_v, expected_v)?;
         Self::new(degree_u, degree_v, knots_u, knots_v, ctrl_pts, weights)
     }
 
@@ -271,6 +311,66 @@ impl NurbsSurface {
         (p, unit_n)
     }
 
+    /// Project a 3D point onto the closest `(u, v)` parameter in this NURBS patch's domain
+    /// using a coarse grid seed followed by damped Gauss-Newton refinement.
+    pub fn project_uv(&self, target: Vec3) -> (f64, f64) {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        const GRID: usize = 16;
+        let mut best_u = 0.5 * (u0 + u1);
+        let mut best_v = 0.5 * (v0 + v1);
+        let mut best_d2 = f64::INFINITY;
+        for i in 0..=GRID {
+            let u = u0 + (u1 - u0) * (i as f64 / GRID as f64);
+            for j in 0..=GRID {
+                let v = v0 + (v1 - v0) * (j as f64 / GRID as f64);
+                let d2 = (self.eval_point(u, v) - target).len_sq();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_u = u;
+                    best_v = v;
+                }
+            }
+        }
+        let (mut u, mut v) = (best_u, best_v);
+        for _ in 0..12 {
+            let (p, su, sv) = self.eval_point_and_partials(u, v);
+            let r = p - target;
+            let d2 = r.len_sq();
+            if d2 <= 1e-22 {
+                break;
+            }
+            let a00 = su.dot(su);
+            let a01 = su.dot(sv);
+            let a11 = sv.dot(sv);
+            let det = a00 * a11 - a01 * a01;
+            if det.abs() <= 1e-24 {
+                break;
+            }
+            let b0 = -su.dot(r);
+            let b1 = -sv.dot(r);
+            let du = (a11 * b0 - a01 * b1) / det;
+            let dv = (a00 * b1 - a01 * b0) / det;
+            let mut step = 1.0;
+            let mut improved = false;
+            for _ in 0..5 {
+                let nu = (u + du * step).clamp(u0, u1);
+                let nv = (v + dv * step).clamp(v0, v1);
+                let nd2 = (self.eval_point(nu, nv) - target).len_sq();
+                if nd2 < d2 {
+                    u = nu;
+                    v = nv;
+                    improved = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !improved || (du * step).abs().max((dv * step).abs()) <= 1e-11 {
+                break;
+            }
+        }
+        (u, v)
+    }
+
     /// Tessellate the NURBS patch into an open manifold quad sheet [`PolyMesh`].
     pub fn tessellate(&self, opts: NurbsTessOptions) -> Result<PolyMesh> {
         let u_segs = opts.u_segs.clamp(2, 256);
@@ -310,13 +410,70 @@ impl NurbsSurface {
     }
 }
 
-fn expand_step_knots(mults: &[usize], unique: &[f64]) -> Result<Vec<f64>> {
+/// Evaluate a 1D (possibly rational) STEP `B_SPLINE_CURVE_WITH_KNOTS` into `segs + 1` points
+/// along its valid parameter domain.
+pub fn eval_bspline_curve_step(
+    degree: usize,
+    mults: &[usize],
+    unique_knots: &[f64],
+    ctrl_pts: &[Vec3],
+    weights: Option<&[f64]>,
+    segs: usize,
+) -> Option<Vec<Vec3>> {
+    let n = ctrl_pts.len();
+    if degree == 0 || degree >= n || degree > MAX_NURBS_DEGREE {
+        return None;
+    }
+    let expected = n.checked_add(degree)?.checked_add(1)?;
+    let knots = expand_step_knots(mults, unique_knots, expected).ok()?;
+    if let Some(ws) = weights {
+        if ws.len() != n || ws.iter().any(|&w| !w.is_finite() || w <= 0.0) {
+            return None;
+        }
+    }
+    let t0 = knots[degree];
+    let t1 = knots[n];
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return None;
+    }
+    let steps = segs.clamp(4, 64);
+    let mut out = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = t0 + (t1 - t0) * (i as f64 / steps as f64);
+        let span = find_knot_span(n, degree, t, &knots);
+        let (basis, _) = basis_and_first_deriv(span, t, degree, &knots);
+        let mut acc = Vec3::ZERO;
+        let mut w_sum = 0.0;
+        for (j, &bj) in basis.iter().enumerate().take(degree + 1) {
+            let ci = span - degree + j;
+            let wt = weights.map_or(1.0, |ws| ws[ci]);
+            let b = bj * wt;
+            acc += ctrl_pts[ci] * b;
+            w_sum += b;
+        }
+        if w_sum.abs() <= 1e-15 {
+            return None;
+        }
+        out.push(acc / w_sum);
+    }
+    Some(out)
+}
+
+fn expand_step_knots(mults: &[usize], unique: &[f64], expected: usize) -> Result<Vec<f64>> {
     if mults.len() != unique.len() || mults.is_empty() {
         return Err(CadError::Nurbs(
             "STEP knot multiplicities and knot values must be non-empty with equal length".into(),
         ));
     }
-    let total: usize = mults.iter().sum();
+    let total = mults
+        .iter()
+        .try_fold(0usize, |acc, &m| acc.checked_add(m))
+        .ok_or_else(|| CadError::Nurbs("STEP knot multiplicity sum overflow".into()))?;
+    if total != expected {
+        return Err(CadError::Nurbs(format!(
+            "STEP knot multiplicity sum {total} != expected knot count {expected}"
+        )));
+    }
     let mut out = Vec::with_capacity(total);
     for (&m, &k) in mults.iter().zip(unique.iter()) {
         for _ in 0..m {

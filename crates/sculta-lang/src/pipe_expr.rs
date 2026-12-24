@@ -126,10 +126,15 @@ pub(crate) fn expect_comp_list(val: Val, max_iters: usize, ctx: &str) -> Result<
                 "{ctx}: expected 'range(...)' or list after 'in', got a mesh"
             ));
         }
+        Val::Lambda(_) => {
+            return Err(format!(
+                "{ctx}: expected 'range(...)' or list after 'in', got a function"
+            ));
+        }
     };
     if items.len() > max_iters {
         return Err(format!(
-            "{ctx}: list length ({}) exceeds limit ({max_iters})",
+            "{ctx}: list length ({}) exceeds limit ({max_iters}). Split the list into chunks of {max_iters} or fewer",
             items.len()
         ));
     }
@@ -158,6 +163,7 @@ pub(crate) fn unpack_comp_item(
             Err(format!("{at} is string \"{s}\", expected {want} {unit}"))
         }
         Val::Mesh(_) => Err(format!("{at} is a mesh, expected {want} {unit}")),
+        Val::Lambda(_) => Err(format!("{at} is a function, expected {want} {unit}")),
     }
 }
 
@@ -171,7 +177,7 @@ pub(crate) fn concat_lists(
     let total = lhs.len().saturating_add(rhs.len());
     if total > max_len {
         return Err(format!(
-            "{ctx}: concatenated list length ({total}) exceeds limit ({max_len})"
+            "{ctx}: concatenated list length ({total}) exceeds limit ({max_len}). Keep combined lists at {max_len} items or fewer, or split into separate statements"
         ));
     }
     lhs.extend(rhs);
@@ -182,6 +188,13 @@ pub(crate) fn concat_lists(
 pub(crate) fn statement_for_error(stmt_line: usize) -> String {
     format!(
         "line {stmt_line}: Sculta-Pipe has no imperative 'for' loop; use a list comprehension instead: [expr for x in range(n)] or [expr for x in list] (e.g. union([box(1, 1, 1, at=(x, 0, 0)) for x in [-2, 0, 2]]))"
+    )
+}
+
+/// Actionable error for statement-level `if cond:` pointing to conditional expressions and filters.
+pub(crate) fn statement_if_error(stmt_line: usize) -> String {
+    format!(
+        "line {stmt_line}: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
     )
 }
 

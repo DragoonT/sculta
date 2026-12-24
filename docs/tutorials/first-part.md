@@ -19,7 +19,7 @@ Check that `npx sculta-3d` runs cleanly:
 npx -y sculta-3d --version
 ```
 
-You should see `sculta 0.4.6`.
+You should see `sculta 0.4.8`.
 
 ## Step 1: Create and verify a base plate
 

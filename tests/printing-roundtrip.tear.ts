@@ -7,17 +7,14 @@ const file = host<ScultaSession, Action, boolean>({
   act(s, { unit, scene }) {
     const before = s.eval(`units("${unit}")\np = box(21.3,7,4)`).parts.p;
     const write = (ext: "glb" | "3mf") => scene ? s.exportSceneBytes(ext) : s.exportBytes(ext);
-    s.insertAsset("part.3mf", write("3mf"));
-    let hint = false;
-    try {
-      s.eval('p = load("part.3mf")');
-    } catch (error) {
-      hint = String(error).includes("export .glb") && String(error).includes("scale");
-    }
-    s.insertAsset("part.glb", write("glb"));
-    const after = s.eval('p = load("part.glb")').parts.p;
     const bounds = (p: typeof before) => [...p.bbox_min, ...p.bbox_max];
-    return hint && after.watertight && bounds(before).every((x, i) => Math.abs(x - bounds(after)[i]) < 1e-5);
+    s.insertAsset("part.3mf", write("3mf"));
+    const after3mf = s.eval('p = load("part.3mf")').parts.p;
+    s.insertAsset("part.glb", write("glb"));
+    const afterGlb = s.eval('p = load("part.glb")').parts.p;
+    return after3mf.watertight && afterGlb.watertight
+      && bounds(before).every((x, i) => Math.abs(x - bounds(after3mf)[i]) < 1e-4)
+      && bounds(before).every((x, i) => Math.abs(x - bounds(afterGlb)[i]) < 1e-5);
   },
   close: s => s.free(),
 });
@@ -28,5 +25,5 @@ export default test<Action, undefined, { file: typeof file }>({
   choices: () => (["mm", "cm", "m"] as const).flatMap(unit =>
     [true, false].map(scene => choice<Action>({ unit, scene }))),
   act(w, a) { w.hosts.file.send(a); },
-  reply(_w, _event, ok) { expect(ok, "3mf-reload-guidance").toEqual(true); },
+  reply(_w, _event, ok) { expect(ok, "3mf-and-glb-unit-roundtrip").toEqual(true); },
 });

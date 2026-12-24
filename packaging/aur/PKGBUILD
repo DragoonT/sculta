@@ -1,0 +1,21 @@
+# Maintainer: Sculta Contributors <https://github.com/wrong-nebula/sculta>
+# AUR package template for prebuilt static Linux binaries (#43).
+# Update `pkgver` and `sha256sums_*` from the GitHub Release `.sha256` file on each tagged release.
+pkgname=sculta-bin
+pkgver=0.4.8
+pkgrel=1
+pkgdesc="Pure-Rust headless 3D polyhedral modeling engine and MCP server (prebuilt static binaries)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/wrong-nebula/sculta"
+license=('GPL-3.0-or-later')
+provides=('sculta' 'sculta-mcp')
+conflicts=('sculta')
+source_x86_64=("${url}/releases/download/v${pkgver}/sculta-linux-x86_64-musl.tar.gz")
+source_aarch64=("${url}/releases/download/v${pkgver}/sculta-linux-aarch64-musl.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/sculta" "${pkgdir}/usr/bin/sculta"
+  install -Dm755 "${srcdir}/sculta-mcp" "${pkgdir}/usr/bin/sculta-mcp"
+}

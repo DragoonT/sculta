@@ -1,9 +1,9 @@
 # Core Craftsmanship & Agent Piloting Blueprint
 
-- **Status:** Milestone #1 Implemented (Milestones #2–#5 Help Wanted)
+- **Status:** Milestone #1 implemented. Feedback welcome on milestones #2–#5.
 - **Target:** Core (`sculta-core` & `sculta-lang`)
 - **Core Impact:** Strictly zero ML weights, `< 5 ms` deterministic checks, `0` extra output tokens on clean `--critique` builds
-- **Design Review:** Required per feature PR (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
+- **Design Review:** Required for each feature. Share feedback through [GitHub Issues](https://github.com/wrong-nebula/sculta/issues).
 
 ---
 

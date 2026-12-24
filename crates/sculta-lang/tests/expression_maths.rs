@@ -462,12 +462,12 @@ fn string_joins_share_a_budget_across_statements() {
 
 #[test]
 fn range_limit_error_points_at_the_split() {
-    // #459: the range() cap names the workaround (two calls of 512 or fewer,
-    // the pattern the 1,000-tile roof uses) instead of only the refusal.
+    // #459 / #167: the range() cap names the workaround (splitting into calls of 2048 or fewer)
+    // instead of only the refusal.
     assert_eq!(
-        err("xs = [i for i in range(1000)]"),
-        "line 1: list comprehension: range count (1000) exceeds limit (512). \
-         Split into ranges of 512 or fewer, one call each"
+        err("xs = [i for i in range(3000)]"),
+        "line 1: list comprehension: range count (3000) exceeds limit (2048). \
+         Split into ranges of 2048 or fewer, one call each"
     );
     assert_num_in(
         "xs = [i for i in range(512)]\nys = [i for i in range(512)]\nv = len(ys)",

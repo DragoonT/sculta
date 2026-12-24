@@ -1,0 +1,115 @@
+name: Release macOS & Windows Binaries
+
+# Linux static binaries come from server-release.yml. This workflow adds native
+# macOS (Apple Silicon + Intel) and Windows (x64) builds of `sculta`, `sculta-mcp`
+# and `sculta-server` to the same GitHub Release, so every OS can install without
+# a Rust toolchain or the WASM package.
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/release-macos-windows.yml
+      - scripts/install.ps1
+      - scripts/install.sh
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: sculta-macos-aarch64
+            server_asset: sculta-server-macos-aarch64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: sculta-macos-x86_64
+            server_asset: sculta-server-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: sculta-windows-x86_64
+            server_asset: sculta-server-windows-x86_64
+    env:
+      OUT: target/${{ matrix.target }}/static-release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build sculta, sculta-mcp, sculta-server
+        shell: bash
+        env:
+          # Static MSVC CRT so the .exe needs no Visual C++ redistributable.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --locked --profile static-release --target ${{ matrix.target }} \
+            -p sculta-cli -p sculta-mcp -p sculta-server
+          ls -l "$OUT"
+
+      - name: Smoke test native binaries
+        shell: bash
+        run: |
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          "$OUT/sculta$ext" --version
+          printf 'flange = box(4,2,0.4) | cut(cyl(0.5,1))\n' > smoke.sculta
+          "$OUT/sculta$ext" eval --strict --out smoke.glb --render smoke.png smoke.sculta | tee smoke.txt
+          grep -q "WT=ok" smoke.txt
+          test -s smoke.glb
+          test -s smoke.png
+          # MCP server answers initialize + tools/list over stdio.
+          printf '%s\n%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | "$OUT/sculta-mcp$ext" | tee mcp.txt
+          grep -q '"eval"' mcp.txt
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          tar -czf "${{ matrix.asset }}.tar.gz" -C "$OUT" sculta sculta-mcp
+          tar -czf "${{ matrix.server_asset }}.tar.gz" -C "$OUT" sculta-server
+          shasum -a 256 *.tar.gz | tee "${{ matrix.asset }}.sha256"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "$env:OUT/sculta.exe","$env:OUT/sculta-mcp.exe" -DestinationPath "${{ matrix.asset }}.zip"
+          Compress-Archive -Path "$env:OUT/sculta-server.exe" -DestinationPath "${{ matrix.server_asset }}.zip"
+          Get-FileHash *.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } | Tee-Object "${{ matrix.asset }}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            *.tar.gz
+            *.zip
+            *.sha256
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Attach verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c *.sha256
+          gh release upload "$GITHUB_REF_NAME" *.tar.gz *.zip *.sha256 --repo "$GITHUB_REPOSITORY" --clobber

@@ -139,6 +139,24 @@ impl Vec3 {
             m[2][0] * self.x + m[2][1] * self.y + m[2][2] * self.z,
         )
     }
+
+    /// Transform a surface normal by the inverse-transpose of a diagonal scale `s`
+    /// and renormalize. Near-zero scale components (`|s_i| <= 1e-12`) leave that
+    /// component unchanged; if the resulting vector is near-zero, returns `self`.
+    #[inline]
+    #[must_use]
+    pub fn scaled_normal(self, s: Self) -> Self {
+        let cof = Self::new(
+            if s.x.abs() > 1e-12 { self.x / s.x } else { self.x },
+            if s.y.abs() > 1e-12 { self.y / s.y } else { self.y },
+            if s.z.abs() > 1e-12 { self.z / s.z } else { self.z },
+        );
+        if cof.len_sq() > 1e-18 {
+            cof.normalized()
+        } else {
+            self
+        }
+    }
 }
 
 impl std::ops::AddAssign for Vec3 {

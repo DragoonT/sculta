@@ -344,7 +344,7 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
     let op = s.next_op();
     let at = if rng.usize(4) == 0 { vec3(rng, -1.0, 1.0) } else { Vec3::ZERO };
     let axis = ['x', 'y', 'z', 'q'][rng.usize(4)];
-    let kind = rng.usize(13);
+    let kind = rng.usize(14);
     if std::env::var_os("SCULTA_FUZZ_TRACE").is_some() {
         eprintln!("  primitive kind {kind} as '{name}'");
     }
@@ -431,6 +431,30 @@ fn chain_primitive(s: &mut Scene, name: &str, rng: &mut Rng) -> Result<MeshInvar
                 op,
             )
             .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
+        }
+        12 => {
+            // Issue #258: exercise make_sheet (open and wrapped draped shells) with sane + extreme params.
+            let rows = 2 + rng.usize(3);
+            let cols = 3 + rng.usize(4);
+            let wrap_u = rng.usize(2) == 0;
+            let grid: Vec<Vec<Vec3>> = (0..rows)
+                .map(|r| {
+                    let z = r as f64 * 0.4;
+                    let rad = 0.5 + 0.1 * r as f64;
+                    (0..cols)
+                        .map(|c| {
+                            if wrap_u {
+                                let a = c as f64 / cols as f64 * std::f64::consts::TAU;
+                                Vec3::new(rad * a.cos(), rad * a.sin(), z + val(rng, -0.05, 0.05))
+                            } else {
+                                Vec3::new(c as f64 * 0.4, val(rng, -0.1, 0.1), z)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            return prim::make_sheet(&grid, val(rng, 0.05, 0.25), wrap_u, op)
+                .and_then(|m| s.set_part(name, m).map_err(|e| e.to_string()));
         }
         _ => {
             if rng.usize(2) == 0 {
@@ -554,13 +578,33 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     struct PanicHookGuard(Option<PanicHook>);
     impl Drop for PanicHookGuard {
         fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                std::panic::set_hook(prev);
+            // Calling `set_hook` while unwinding triggers a double-panic SIGABRT (#761).
+            if !std::thread::panicking() {
+                if let Some(prev) = self.0.take() {
+                    std::panic::set_hook(prev);
+                }
             }
         }
     }
     let _hook_guard = PanicHookGuard(Some(std::panic::take_hook()));
     std::panic::set_hook(Box::new(|_| {}));
+
+    // Adaptive per-chain timeout: calibrate CPU speed + available parallelism (capped at 6x),
+    // unless `SCULTA_FUZZ_TIMEOUT` supplies an exact override in seconds (#761).
+    let cal_t0 = Instant::now();
+    let mut cal_acc = 0u64;
+    for k in 0..200_000u64 {
+        cal_acc = cal_acc.wrapping_add(k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17);
+    }
+    std::hint::black_box(cal_acc);
+    let cal_ms = cal_t0.elapsed().as_secs_f64() * 1000.0;
+    let par = std::thread::available_parallelism().map_or(2, |n| n.get()) as f64;
+    let speed_factor = (cal_ms / 1.5).clamp(1.0, 4.0) * (4.0 / par.min(4.0)).clamp(1.0, 2.0);
+    let adaptive_scale = speed_factor.clamp(1.0, 6.0);
+    let env_timeout: Option<u64> = std::env::var("SCULTA_FUZZ_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let chain_timeout_s: u64 = env_timeout.unwrap_or_else(|| (20.0 * adaptive_scale).ceil() as u64);
 
     // Chains run on a worker so a hang is reported with its seed instead of stalling the suite.
     let (tx, rx) = mpsc::channel::<(u64, Option<Result<(), String>>)>();
@@ -580,8 +624,7 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
     let mut slowest = (0.0f64, 0u64);
     let mut started = Instant::now();
     while finished < chains {
-        let limit: u64 = std::env::var("SCULTA_FUZZ_TIMEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
-        match rx.recv_timeout(Duration::from_secs(limit)) {
+        match rx.recv_timeout(Duration::from_secs(chain_timeout_s)) {
             Ok((seed, None)) => {
                 current = seed;
                 started = Instant::now();
@@ -598,8 +641,8 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
             }
             Err(_) => {
                 // The worker silences the panic hook, so print before panicking.
-                eprintln!("chain seed {current} did not finish within {limit} s (hang); failures so far: {failures:#?}");
-                panic!("chain seed {current} did not finish within {limit} s (hang)");
+                eprintln!("chain seed {current} did not finish within {chain_timeout_s} s (hang); failures so far: {failures:#?}");
+                panic!("chain seed {current} did not finish within {chain_timeout_s} s (hang)");
             }
         }
     }
@@ -608,7 +651,8 @@ fn test_seeded_extreme_argument_chains_end_valid_or_in_a_clean_error() {
         eprintln!("FUZZ FAILURE: {f}");
     }
     assert!(failures.is_empty(), "{} of {chains} chains failed:\n{}", failures.len(), failures.join("\n"));
-    let max_chain_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
+    let base_max_s = if cfg!(debug_assertions) { 25.0 } else { 10.0 };
+    let max_chain_s = env_timeout.map_or(base_max_s * adaptive_scale, |t| t as f64);
     assert!(slowest.0 < max_chain_s, "chain seed {} took {:.1}s (limit {max_chain_s:.0}s)", slowest.1, slowest.0);
 }
 
@@ -687,13 +731,19 @@ fn test_exports_are_byte_identical_across_runs_and_threads() {
 #[test]
 fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
     use sculta_core::export::export_mesh_bytes;
-    use sculta_core::import::{read_glb_bytes, read_obj_bytes, read_stl_bytes};
+    use sculta_core::import::{
+        import_mesh_bytes, read_glb_bytes, read_gltf_bytes, read_obj_bytes, read_stl_bytes,
+    };
     use sculta_core::primitives::make_box;
 
     let seed_mesh = make_box(2.0, 1.5, 1.0, 1);
     let valid_obj = export_mesh_bytes(&seed_mesh, "obj").expect("seed obj");
     let valid_stl = export_mesh_bytes(&seed_mesh, "stl").expect("seed stl");
     let valid_glb = export_mesh_bytes(&seed_mesh, "glb").expect("seed glb");
+    let valid_gltf = export_mesh_bytes(&seed_mesh, "gltf").expect("seed gltf");
+    let valid_3mf = export_mesh_bytes(&seed_mesh, "3mf").expect("seed 3mf");
+    let valid_ply = export_mesh_bytes(&seed_mesh, "ply").expect("seed ply");
+    let valid_off = export_mesh_bytes(&seed_mesh, "off").expect("seed off");
 
     let mut rng = Rng(0x2580_F022_CAFE_1234);
 
@@ -769,6 +819,10 @@ fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
         assert_mesh_safe("obj_edge", read_obj_bytes(edge));
         assert_mesh_safe("stl_edge", read_stl_bytes(edge));
         assert_mesh_safe("glb_edge", read_glb_bytes(edge));
+        assert_mesh_safe("gltf_edge", read_gltf_bytes(edge));
+        assert_mesh_safe("3mf_edge", import_mesh_bytes(edge, "3mf"));
+        assert_mesh_safe("ply_edge", import_mesh_bytes(edge, "ply"));
+        assert_mesh_safe("off_edge", import_mesh_bytes(edge, "off"));
     }
 
     for iter in 0..400 {
@@ -780,6 +834,20 @@ fn test_import_parsers_adversarial_fuzz_zero_panics_zero_nans() {
 
         let glb_buf = mutate(&valid_glb, &mut rng);
         assert_mesh_safe(&format!("glb_{iter}"), read_glb_bytes(&glb_buf));
+
+        if iter < 200 {
+            let gltf_buf = mutate(&valid_gltf, &mut rng);
+            assert_mesh_safe(&format!("gltf_{iter}"), read_gltf_bytes(&gltf_buf));
+
+            let tmf_buf = mutate(&valid_3mf, &mut rng);
+            assert_mesh_safe(&format!("3mf_{iter}"), import_mesh_bytes(&tmf_buf, "3mf"));
+
+            let ply_buf = mutate(&valid_ply, &mut rng);
+            assert_mesh_safe(&format!("ply_{iter}"), import_mesh_bytes(&ply_buf, "ply"));
+
+            let off_buf = mutate(&valid_off, &mut rng);
+            assert_mesh_safe(&format!("off_{iter}"), import_mesh_bytes(&off_buf, "off"));
+        }
     }
 }
 

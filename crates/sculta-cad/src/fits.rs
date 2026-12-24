@@ -103,23 +103,30 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
         )));
     }
 
-    let it_um = iso_it_width_um(nominal_mm, grade);
-    let d_geom = iso_step_geom_mean(nominal_mm);
+    let step_idx = iso_main_step_index(nominal_mm);
+    let it_um = f64::from(iso_it_width_um(step_idx, grade));
 
     let (lower_um, upper_um) = if is_hole {
         match letters {
             "H" => (0.0, it_um),
             "JS" => (-0.5 * it_um, 0.5 * it_um),
             "G" => {
-                let ei = (2.5 * d_geom.powf(0.34)).round();
+                let ei = f64::from(-SHAFT_G_ES_UM[step_idx]);
                 (ei, ei + it_um)
             }
             "F" => {
-                let ei = (5.5 * d_geom.powf(0.41)).round();
+                let ei = f64::from(-SHAFT_F_ES_UM[step_idx]);
                 (ei, ei + it_um)
             }
             "K" => {
-                let es = 0.0;
+                // ISO 286-1:2010 §4.3.2.5 / Table 2 & Table 3: for grades <= IT8 and nominal > 3 mm,
+                // ES = -ei_k + Δ where Δ = IT_n - IT_{n-1}; otherwise ES = 0.
+                let es = if grade <= 8 && step_idx > 0 {
+                    let delta = iso_delta_um(step_idx, grade);
+                    f64::from(-SHAFT_K_EI_UM[step_idx] + delta)
+                } else {
+                    0.0
+                };
                 (es - it_um, es)
             }
             other => {
@@ -133,40 +140,44 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
             "h" => (-it_um, 0.0),
             "js" => (-0.5 * it_um, 0.5 * it_um),
             "g" => {
-                let es = -(2.5 * d_geom.powf(0.34)).round();
+                let es = f64::from(SHAFT_G_ES_UM[step_idx]);
                 (es - it_um, es)
             }
             "f" => {
-                let es = -(5.5 * d_geom.powf(0.41)).round();
+                let es = f64::from(SHAFT_F_ES_UM[step_idx]);
                 (es - it_um, es)
             }
             "e" => {
-                let es = -(11.0 * d_geom.powf(0.41)).round();
+                let es = f64::from(SHAFT_E_ES_UM[step_idx]);
                 (es - it_um, es)
             }
             "d" => {
-                let es = -(16.0 * d_geom.powf(0.44)).round();
+                let es = f64::from(SHAFT_D_ES_UM[step_idx]);
                 (es - it_um, es)
             }
             "k" => {
-                let ei = (0.6 * d_geom.cbrt()).round().max(1.0);
+                // ISO 286-1:2010 Table 5: tabulated ei applies to IT4..=IT7; above IT7, ei = 0.
+                let ei = if grade <= 7 {
+                    f64::from(SHAFT_K_EI_UM[step_idx])
+                } else {
+                    0.0
+                };
                 (ei, ei + it_um)
             }
             "m" => {
-                let ei = (2.8 * d_geom.cbrt()).round();
+                let ei = f64::from(SHAFT_M_EI_UM[step_idx]);
                 (ei, ei + it_um)
             }
             "n" => {
-                let ei = (5.0 * d_geom.powf(0.34)).round();
+                let ei = f64::from(SHAFT_N_EI_UM[step_idx]);
                 (ei, ei + it_um)
             }
             "p" => {
-                let ei = (iso_it_width_um(nominal_mm, 7) + 1.0)
-                    .max((5.6 * d_geom.powf(0.41)).round());
+                let ei = f64::from(SHAFT_P_EI_UM[step_idx]);
                 (ei, ei + it_um)
             }
             "s" => {
-                let ei = (iso_it_width_um(nominal_mm, 7) + 0.4 * d_geom).round();
+                let ei = f64::from(iso_shaft_s_ei_um(nominal_mm));
                 (ei, ei + it_um)
             }
             other => {
@@ -188,46 +199,109 @@ fn parse_and_eval_band(nominal_mm: f64, spec: &str, expect_hole: bool) -> Result
     })
 }
 
-/// ISO 286 nominal diameter step geometric mean `D = sqrt(D1 * D2)` (mm).
-fn iso_step_geom_mean(d: f64) -> f64 {
-    const STEPS: [(f64, f64); 13] = [
-        (1.0, 3.0),
-        (3.0, 6.0),
-        (6.0, 10.0),
-        (10.0, 18.0),
-        (18.0, 30.0),
-        (30.0, 50.0),
-        (50.0, 80.0),
-        (80.0, 120.0),
-        (120.0, 180.0),
-        (180.0, 250.0),
-        (250.0, 315.0),
-        (315.0, 400.0),
-        (400.0, 500.0),
-    ];
-    for (lo, hi) in STEPS {
+/// Upper bounds (mm, inclusive) for the 13 main ISO 286-1 nominal diameter steps (`0 < d <= 500`).
+const ISO_MAIN_STEPS_MM: [f64; 13] = [
+    3.0, 6.0, 10.0, 18.0, 30.0, 50.0, 80.0, 120.0, 180.0, 250.0, 315.0, 400.0, 500.0,
+];
+
+/// ISO 286-1:2010 Table 1 standard tolerance widths (µm) for `IT4..=IT11` (`col = grade - 4`).
+/// `IT4` is stored so `Delta = IT_n - IT_{n-1}` is exact for `IT5..=IT8` (Table 3).
+const ISO_IT_UM: [[i32; 8]; 13] = [
+    // IT4, IT5, IT6, IT7, IT8, IT9, IT10, IT11
+    [3, 4, 6, 10, 14, 25, 40, 60],       // <= 3
+    [4, 5, 8, 12, 18, 30, 48, 75],       // > 3 ..= 6
+    [4, 6, 9, 15, 22, 36, 58, 90],       // > 6 ..= 10
+    [5, 8, 11, 18, 27, 43, 70, 110],     // > 10 ..= 18
+    [6, 9, 13, 21, 33, 52, 84, 130],     // > 18 ..= 30
+    [7, 11, 16, 25, 39, 62, 100, 160],   // > 30 ..= 50
+    [8, 13, 19, 30, 46, 74, 120, 190],   // > 50 ..= 80
+    [10, 15, 22, 35, 54, 87, 140, 220],  // > 80 ..= 120
+    [12, 18, 25, 40, 63, 100, 160, 250], // > 120 ..= 180
+    [14, 20, 29, 46, 72, 115, 185, 290], // > 180 ..= 250
+    [16, 23, 32, 52, 81, 130, 210, 320], // > 250 ..= 315
+    [18, 25, 36, 57, 89, 140, 230, 360], // > 315 ..= 400
+    [20, 27, 40, 63, 97, 155, 250, 400], // > 400 ..= 500
+];
+
+/// ISO 286-1:2010 Table 4 fundamental upper deviations `es` (µm) for shafts `d`, `e`, `f`, `g`.
+const SHAFT_D_ES_UM: [i32; 13] = [
+    -20, -30, -40, -50, -65, -80, -100, -120, -145, -170, -190, -210, -230,
+];
+const SHAFT_E_ES_UM: [i32; 13] = [
+    -14, -20, -25, -32, -40, -50, -60, -72, -85, -100, -110, -125, -135,
+];
+const SHAFT_F_ES_UM: [i32; 13] = [
+    -6, -10, -13, -16, -20, -25, -30, -36, -43, -50, -56, -62, -68,
+];
+const SHAFT_G_ES_UM: [i32; 13] = [-2, -4, -5, -6, -7, -9, -10, -12, -14, -15, -17, -18, -20];
+
+/// ISO 286-1:2010 Table 5 fundamental lower deviations `ei` (µm) for shafts `k` (IT4..=IT7), `m`, `n`, `p`.
+const SHAFT_K_EI_UM: [i32; 13] = [0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5];
+const SHAFT_M_EI_UM: [i32; 13] = [2, 4, 6, 7, 8, 9, 11, 13, 15, 17, 20, 21, 23];
+const SHAFT_N_EI_UM: [i32; 13] = [4, 8, 10, 12, 15, 17, 20, 23, 27, 31, 34, 37, 40];
+const SHAFT_P_EI_UM: [i32; 13] = [6, 12, 15, 18, 22, 26, 32, 37, 43, 50, 56, 62, 68];
+
+/// ISO 286-1:2010 Table 5 fundamental lower deviations `ei` (µm) for shaft `s` across all
+/// subdivided size steps up to 500 mm.
+const SHAFT_S_SUBSTEPS_UM: [(f64, i32); 22] = [
+    (3.0, 14),
+    (6.0, 19),
+    (10.0, 23),
+    (18.0, 28),
+    (30.0, 35),
+    (50.0, 43),
+    (65.0, 53),
+    (80.0, 59),
+    (100.0, 71),
+    (120.0, 79),
+    (140.0, 92),
+    (160.0, 100),
+    (180.0, 108),
+    (200.0, 122),
+    (225.0, 130),
+    (250.0, 140),
+    (280.0, 158),
+    (315.0, 170),
+    (355.0, 190),
+    (400.0, 208),
+    (450.0, 232),
+    (500.0, 252),
+];
+
+/// Index into [`ISO_MAIN_STEPS_MM`] for a nominal diameter `d` in `1.0..=500.0` mm.
+fn iso_main_step_index(d: f64) -> usize {
+    for (idx, &hi) in ISO_MAIN_STEPS_MM.iter().enumerate() {
         if d <= hi {
-            return (lo * hi).sqrt();
+            return idx;
         }
     }
-    (400.0 * 500.0_f64).sqrt()
+    ISO_MAIN_STEPS_MM.len() - 1
 }
 
-/// ISO 286 standard tolerance width `IT_n` in micrometres (`i = 0.45 * D^(1/3) + 0.001 * D`).
-fn iso_it_width_um(nominal_mm: f64, grade: u8) -> f64 {
-    let d = iso_step_geom_mean(nominal_mm);
-    let i = 0.45 * d.cbrt() + 0.001 * d;
-    let factor = match grade {
-        5 => 7.0,
-        6 => 10.0,
-        7 => 16.0,
-        8 => 25.0,
-        9 => 40.0,
-        10 => 64.0,
-        11 => 100.0,
-        _ => 16.0,
-    };
-    (factor * i).round()
+/// Exact ISO 286-1:2010 Table 1 standard tolerance width `IT_n` (µm) for `grade` in `4..=11`.
+#[inline]
+fn iso_it_width_um(step_idx: usize, grade: u8) -> i32 {
+    ISO_IT_UM[step_idx][usize::from(grade - 4)]
+}
+
+/// Exact ISO 286-1:2010 Table 3 `Delta = IT_n - IT_{n-1}` (µm) for `grade` in `5..=8` above 3 mm.
+#[inline]
+fn iso_delta_um(step_idx: usize, grade: u8) -> i32 {
+    if step_idx == 0 {
+        0
+    } else {
+        iso_it_width_um(step_idx, grade) - iso_it_width_um(step_idx, grade - 1)
+    }
+}
+
+/// Exact ISO 286-1:2010 Table 5 lower deviation `ei` (µm) for shaft `s` (including >50 mm sub-steps).
+fn iso_shaft_s_ei_um(d: f64) -> i32 {
+    for &(hi, ei) in &SHAFT_S_SUBSTEPS_UM {
+        if d <= hi {
+            return ei;
+        }
+    }
+    SHAFT_S_SUBSTEPS_UM[SHAFT_S_SUBSTEPS_UM.len() - 1].1
 }
 
 #[inline]

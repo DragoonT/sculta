@@ -66,8 +66,9 @@ pub struct GlbNode<'a> {
 /// its own. (A part that called `smooth()` with exactly the built-in default cannot be told apart
 /// from an untouched one, so it follows the scene default too.)
 pub fn effective_smoothing(mesh: &PolyMesh, settings: &ExportSettings) -> (Option<f64>, bool) {
-    let on_default =
-        mesh.smooth_angle_deg == Some(DEFAULT_SMOOTH_ANGLE_DEG) && mesh.weighted_normals;
+    let on_default = mesh.smooth_spans().is_empty()
+        && mesh.smooth_angle_deg == Some(DEFAULT_SMOOTH_ANGLE_DEG)
+        && mesh.weighted_normals;
     match settings.smooth_deg {
         Some(a) if on_default => (Some(a).filter(|a| *a > 0.0), true),
         _ => (
@@ -196,6 +197,21 @@ pub fn add_glb_provenance_with_decals(
 /// (see [`ExportSettings`]) and the node is translated to `pivot + translation`, so world placement
 /// is unchanged. Every node keeps its own mesh.
 pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, false)
+}
+
+/// Like [`write_glb_nodes`], but keeps separate polygon corners when packing primitives so
+/// distinct faces never share vertex indices even when positions, normals, UVs, and quantized
+/// colors coincide. Triangles from the same polygon still reuse corners.
+pub fn write_glb_nodes_by_corner(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, String> {
+    write_glb_nodes_with_mode(nodes, opts, true)
+}
+
+fn write_glb_nodes_with_mode(
+    nodes: &[GlbNode],
+    opts: &GlbOptions,
+    by_corner: bool,
+) -> Result<Vec<u8>, String> {
     let prepared: Vec<(Arc<PolyMesh>, Vec3)> = nodes
         .iter()
         .map(|n| match prepare_mesh(n.mesh, &opts.settings) {
@@ -221,6 +237,7 @@ pub fn write_glb_nodes(nodes: &[GlbNode], opts: &GlbOptions) -> Result<Vec<u8>, 
         yup: opts.yup,
         deduplicate: false,
         preserve_node_names: true,
+        by_corner,
         ..Default::default()
     };
     let glb = write_scene_glb_bytes_with_options(&wrapped, opts.unit, scene_opts)?;
@@ -287,7 +304,29 @@ pub fn write_glb_bytes_opts_named(
     add_glb_provenance(&glb, opts.unit, &[])
 }
 
-/// Export by extension string into memory bytes; `.glb` honours `opts.settings` (pivot, smoothing).
+/// Export a mesh to Wavefront `.obj` bytes while applying `settings`'s default smoothing
+/// policy (`smooth(angle)` / `flat()`, preserving any per-part override on `mesh`).
+pub fn write_obj_bytes_with_settings(
+    mesh: &PolyMesh,
+    yup: bool,
+    settings: &ExportSettings,
+) -> Result<Vec<u8>, String> {
+    let (angle, weighted) = effective_smoothing(mesh, settings);
+    let own = (
+        mesh.smooth_angle_deg.filter(|a| *a > 0.0),
+        mesh.weighted_normals,
+    );
+    if own == (angle, weighted) {
+        crate::export::write_obj_bytes_with_yup(mesh, yup)
+    } else {
+        let mut m = mesh.clone();
+        m.smooth_angle_deg = angle;
+        m.weighted_normals = weighted;
+        crate::export::write_obj_bytes_with_yup(&m, yup)
+    }
+}
+
+/// Export by extension string into memory bytes; `.glb`, `.gltf`, and `.obj` honour `opts.settings`.
 pub fn export_mesh_bytes_opts(
     mesh: &PolyMesh,
     ext: &str,
@@ -295,6 +334,8 @@ pub fn export_mesh_bytes_opts(
 ) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => write_glb_bytes_opts(mesh, opts),
+        "gltf" => crate::export::glb_to_gltf_bytes(&write_glb_bytes_opts(mesh, opts)?),
+        "obj" => write_obj_bytes_with_settings(mesh, false, &opts.settings),
         _ => export_mesh_bytes_with_unit(mesh, ext, opts.unit),
     }
 }
@@ -324,6 +365,15 @@ pub fn export_mesh_with_options_named(
         "glb" => {
             let bytes = write_glb_bytes_opts_named(mesh, opts, name)?;
             std::fs::write(path, bytes).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "gltf" => {
+            let glb = write_glb_bytes_opts_named(mesh, opts, name)?;
+            let gltf = crate::export::glb_to_gltf_bytes(&glb)?;
+            std::fs::write(path, gltf).map_err(|e| format!("create {}: {e}", path.display()))
+        }
+        "obj" => {
+            let obj = write_obj_bytes_with_settings(mesh, false, &opts.settings)?;
+            std::fs::write(path, obj).map_err(|e| format!("create {}: {e}", path.display()))
         }
         #[cfg(not(target_arch = "wasm32"))]
         "blend" => crate::export::write_blend_from_glb_bytes(&write_glb_bytes_opts_named(mesh, opts, name)?, path),

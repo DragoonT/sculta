@@ -29,6 +29,98 @@ pub enum DfmCheckStatus {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementMode {
+    /// Automatically center on the usable build area and drop Z to 0 (default).
+    #[default]
+    Auto,
+    /// Check the exact supplied coordinates without shifting or re-centering, including negative coordinates (#876).
+    Fixed,
+}
+
+impl PlacementMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "fixed" => Ok(Self::Fixed),
+            other => Err(format!(
+                "placement must be 'auto' or 'fixed' (got '{other}')"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
+/// Bed placement pose evaluated by DFM checks and optionally preserved in `.3mf` export (#876).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckedPose {
+    pub mode: PlacementMode,
+    /// Translation `[dx, dy, dz]` in mm applied from input geometry coordinates to checked bed coordinates.
+    pub translation_mm: [f64; 3],
+    pub checked_bbox_min_mm: [f64; 3],
+    pub checked_bbox_max_mm: [f64; 3],
+    /// 3MF `<item transform="..."/>` matrix string when `translation_mm` is non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_3mf: Option<String>,
+}
+
+/// Compute the exact bed placement pose and translation for a bounding box under `options` (#876).
+pub fn compute_checked_pose(
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    printer: &PrinterProfile,
+    options: &DfmOptions,
+) -> CheckedPose {
+    let usable_ox = printer.usable_origin_offset_mm[0];
+    let usable_oy = printer.usable_origin_offset_mm[1];
+    let usable_cx = usable_ox + 0.5 * printer.build_volume_mm[0];
+    let usable_cy = usable_oy + 0.5 * printer.build_volume_mm[1];
+
+    let (dx, dy, dz) = match options.placement {
+        PlacementMode::Fixed => (0.0, 0.0, 0.0),
+        PlacementMode::Auto => {
+            let (dx, dy) = if options.plate_center_xy {
+                (
+                    usable_cx - 0.5 * (bbox_min[0] + bbox_max[0]),
+                    usable_cy - 0.5 * (bbox_min[1] + bbox_max[1]),
+                )
+            } else {
+                let dx = if bbox_min[0] >= 0.0 {
+                    0.0
+                } else {
+                    usable_cx - 0.5 * (bbox_min[0] + bbox_max[0])
+                };
+                let dy = if bbox_min[1] >= 0.0 {
+                    0.0
+                } else {
+                    usable_cy - 0.5 * (bbox_min[1] + bbox_max[1])
+                };
+                (dx, dy)
+            };
+            (dx, dy, -bbox_min[2])
+        }
+    };
+    let transform_3mf = if dx.abs() + dy.abs() + dz.abs() > 1e-9 {
+        Some(format!("1 0 0 0 1 0 0 0 1 {dx:.6} {dy:.6} {dz:.6}"))
+    } else {
+        None
+    };
+    CheckedPose {
+        mode: options.placement,
+        translation_mm: [dx, dy, dz],
+        checked_bbox_min_mm: [bbox_min[0] + dx, bbox_min[1] + dy, bbox_min[2] + dz],
+        checked_bbox_max_mm: [bbox_max[0] + dx, bbox_max[1] + dy, bbox_max[2] + dz],
+        transform_3mf,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DfmOptions {
     pub layer_height_mm: Option<f64>,
@@ -41,6 +133,8 @@ pub struct DfmOptions {
     pub wall_loops: u8,
     pub skip_wall_thickness: bool,
     pub plate_center_xy: bool,
+    #[serde(default)]
+    pub placement: PlacementMode,
     pub slice_step_mm: Option<f64>,
 }
 
@@ -57,6 +151,7 @@ impl Default for DfmOptions {
             wall_loops: 2,
             skip_wall_thickness: false,
             plate_center_xy: true,
+            placement: PlacementMode::Auto,
             slice_step_mm: None,
         }
     }
@@ -140,6 +235,7 @@ pub struct DfmReport {
     pub printable: bool,
     pub printer_id: String,
     pub material_id: String,
+    pub checked_pose: CheckedPose,
     pub checks: BTreeMap<String, DfmCheckStatus>,
     pub issues: Vec<DfmIssue>,
     pub stats: PrintStats,
@@ -178,6 +274,7 @@ pub struct CompactDfmReport {
     pub printable: bool,
     pub printer_id: String,
     pub material_id: String,
+    pub checked_pose: CheckedPose,
     pub checks: BTreeMap<String, DfmCheckStatus>,
     pub issues: Vec<CompactDfmIssue>,
     pub stats: PrintStats,
@@ -189,6 +286,7 @@ impl From<&DfmReport> for CompactDfmReport {
             printable: rep.printable,
             printer_id: rep.printer_id.clone(),
             material_id: rep.material_id.clone(),
+            checked_pose: rep.checked_pose.clone(),
             checks: rep.checks.clone(),
             issues: rep.issues.iter().map(CompactDfmIssue::from).collect(),
             stats: rep.stats.clone(),
@@ -202,6 +300,7 @@ pub struct SummaryDfmReport {
     pub printable: bool,
     pub printer_id: String,
     pub material_id: String,
+    pub checked_pose: CheckedPose,
     pub checks: BTreeMap<String, DfmCheckStatus>,
     pub issue_count: usize,
     pub fail_count: usize,
@@ -228,6 +327,7 @@ impl From<&DfmReport> for SummaryDfmReport {
             printable: rep.printable,
             printer_id: rep.printer_id.clone(),
             material_id: rep.material_id.clone(),
+            checked_pose: rep.checked_pose.clone(),
             checks: rep.checks.clone(),
             issue_count: rep.issues.len(),
             fail_count,
@@ -304,6 +404,10 @@ pub fn audit_mesh(
             printable: false,
             printer_id: printer.id.into(),
             material_id: material.id.into(),
+            checked_pose: CheckedPose {
+                mode: options.placement,
+                ..Default::default()
+            },
             checks,
             issues,
             stats,
@@ -425,28 +529,8 @@ pub fn audit_mesh(
     // -------------------------------------------------------------------------
     let usable_ox = printer.usable_origin_offset_mm[0];
     let usable_oy = printer.usable_origin_offset_mm[1];
-    let usable_cx = usable_ox + 0.5 * printer.build_volume_mm[0];
-    let usable_cy = usable_oy + 0.5 * printer.build_volume_mm[1];
-
-    let (dx, dy) = if options.plate_center_xy {
-        (
-            usable_cx - 0.5 * (inv.bbox_min[0] + inv.bbox_max[0]),
-            usable_cy - 0.5 * (inv.bbox_min[1] + inv.bbox_max[1]),
-        )
-    } else {
-        let dx = if inv.bbox_min[0] >= 0.0 {
-            0.0
-        } else {
-            usable_cx - 0.5 * (inv.bbox_min[0] + inv.bbox_max[0])
-        };
-        let dy = if inv.bbox_min[1] >= 0.0 {
-            0.0
-        } else {
-            usable_cy - 0.5 * (inv.bbox_min[1] + inv.bbox_max[1])
-        };
-        (dx, dy)
-    };
-    let dz = -inv.bbox_min[2];
+    let checked_pose = compute_checked_pose(inv.bbox_min, inv.bbox_max, printer, options);
+    let [dx, dy, dz] = checked_pose.translation_mm;
 
     let sx = inv.size[0];
     let sy = inv.size[1];
@@ -1806,6 +1890,7 @@ pub fn audit_mesh(
         printable,
         printer_id: printer.id.into(),
         material_id: material.id.into(),
+        checked_pose,
         checks,
         issues,
         stats,
@@ -1854,6 +1939,10 @@ pub fn audit_scene(
             printable: false,
             printer_id: printer.id.into(),
             material_id: material.id.into(),
+            checked_pose: CheckedPose {
+                mode: options.placement,
+                ..Default::default()
+            },
             checks,
             issues: vec![DfmIssue {
                 check: "watertight".into(),

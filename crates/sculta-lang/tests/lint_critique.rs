@@ -266,11 +266,61 @@ fn contacts_cover_transformed_instances_and_large_assemblies() {
     let rep_y = disjoint_y.lint(LintOptions::default());
     assert!(rep_y.clean && rep_y.findings.is_empty(), "{:?}", rep_y.findings);
 
-    // Pathological overlapping cluster (>4096 overlapping AABB pairs) cleanly triggers CONTACT_CHECK_INCOMPLETE
-    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,0.01*i,0) for i in range(95)])");
-    let report = dense.lint(LintOptions::default());
-    assert!(!report.clean);
-    assert!(report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+    // 91 overlapping boxes give 4095 candidates. One isolated touching pair fits exactly.
+    let exact = eval_clean_scene(
+        "_p=box(1,1,1)\ninst(_p,at=[(0,0.01*i,0) for i in range(91)])\n\
+         a=box(1,1,1,at=(4,0,0))\nb=box(1,1,1,at=(5,0,0))",
+    );
+    let report = exact.lint(LintOptions::default());
+    assert_eq!(report.contacts.len(), 4096);
+    assert!(!report.findings.iter().any(|f| f.code == "CONTACT_CHECK_INCOMPLETE"));
+}
+
+#[test]
+fn contact_budget_counts_only_skipped_candidates() {
+    let warning = |scene: &Scene, report_disjoint| {
+        let report = scene.lint(LintOptions {
+            report_disjoint,
+            ..Default::default()
+        });
+        assert!(!report.clean);
+        assert_eq!(report.contacts.len(), 4096);
+        report
+            .findings
+            .into_iter()
+            .find(|f| f.code == "CONTACT_CHECK_INCOMPLETE")
+            .expect("expected a contact budget warning")
+            .message
+    };
+
+    // The 50 by 20 roof in #458. Every tile touches the slab, plus edge and corner neighbors.
+    let roof = eval_clean_scene(
+        "slab=box(50,20,1,z0=-1)\n_tile=box(1,1,1,z0=0)\n\
+         inst(_tile,at=[(i%50-24.5,floor(i/50)-9.5,0) for i in range(500)],name=\"a\")\n\
+         inst(_tile,at=[(i%50-24.5,floor(i/50)+0.5,0) for i in range(500)],name=\"b\")",
+    );
+    let msg = warning(&roof, false);
+    assert!(msg.contains("4096 of 4792 candidate pairs checked, 696 skipped"), "{msg}");
+
+    // Every probe hits. Count the first skipped pair plus 65,536 bounded probes.
+    let dense = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(400)])");
+    let msg = warning(&dense, false);
+    assert!(msg.contains("4096 candidate pairs checked, at least 65537 skipped"), "{msg}");
+
+    // Rejected comparisons spend the counting budget, but are not skipped candidates.
+    // The first 92 boxes contribute 4,186 candidates. The last pair is beyond the probe limit.
+    let sparse = eval_clean_scene(
+        "_p=box(1,1,1)\ninst(_p,at=[(0,0.001*i,0) for i in range(92)],name=\"cluster\")\n\
+         inst(_p,at=[(5,3*i,0) for i in range(400)],name=\"row\")\n\
+         a=box(1,1,1,at=(9,0,0))\nb=box(1,1,1,at=(10,0,0))",
+    );
+    let msg = warning(&sparse, false);
+    assert!(msg.contains("4096 candidate pairs checked, at least 90 skipped"), "{msg}");
+
+    // All 400 * 399 / 2 pairs qualify with --report-disjoint, even for distant boxes.
+    let far = eval_clean_scene("_p=box(1,1,1)\ninst(_p,at=[(3*i,0,0) for i in range(400)])");
+    let msg = warning(&far, true);
+    assert!(msg.contains("4096 of 79800 candidate pairs checked, 75704 skipped"), "{msg}");
 }
 
 #[test]

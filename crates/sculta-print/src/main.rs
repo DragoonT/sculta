@@ -2,9 +2,11 @@
 //! orientation, diagnostic heatmaps, and slicer-ready .3mf / .step export.
 
 use sculta_print::{
-    default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, DfmCheckStatus, DfmOptions,
-    Export3mfOptions, MaterialProfile, OrientCandidate, PrintError, PrinterProfile, Tech,
+    compute_checked_pose, default_material_for_printer, get_material, get_printer,
+    list_heat_inserts, list_materials, list_printers, load_input_path, mcp, parse_tech,
+    resolve_bore_fit, verify_spec_on_mesh, BoreOrientation, CheckedPose, DfmCheckStatus,
+    DfmOptions, Export3mfOptions, FitCalibrationProfile, MaterialProfile, OrientCandidate,
+    PlacementMode, PrintError, PrinterProfile, SpecContract, SpecEvalContext, SpecReport, Tech,
     UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
 use serde::Serialize;
@@ -62,11 +64,12 @@ fn print_help() {
         "sculta-print {} — pure-Rust 3D printing DFM audit, orientation & .3mf/.step export\n\
          \n\
          USAGE:\n\
-           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
+           sculta-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--placement auto|fixed] [--spec <path.json>] [--calibration <path.json>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json] [--detail summary|compact|full] [--include-faces]\n\
            sculta-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json] [--detail summary|compact|full] [--include-faces]\n\
-           sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
+           sculta-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--placement fixed|auto] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
+           sculta-print fit --shaft <mm> --clearance <mm> --orientation vertical|horizontal|angled [--printer <id>] [--material <id>] [--nozzle <mm>] [--calibration <path.json>] [--json]\n\
            sculta-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
-           sculta-print --mcp [--root DIR]...   (or SCULTA_MCP_ROOT=DIR[:DIR]) limit MCP file access to DIR\n\
+           sculta-print --mcp [--root DIR]... [--log FILE]  limit MCP file access / write JSONL session journal\n\
            sculta-print --version\n\
            sculta-print --help",
         env!("CARGO_PKG_VERSION")
@@ -80,6 +83,8 @@ struct CheckJson<'a, R: Serialize> {
     unit: &'a UnitScale,
     ams_swaps: usize,
     purge_grams: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_report: Option<&'a SpecReport>,
 }
 
 #[derive(Serialize)]
@@ -128,6 +133,7 @@ struct ExportJson<'a> {
     printer_id: &'a str,
     material_id: &'a str,
     oriented: bool,
+    checked_pose: &'a CheckedPose,
     unit: &'a UnitScale,
     parts: usize,
     bbox_min_mm: [f64; 3],
@@ -290,6 +296,9 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut heatmap_path: Option<String> = None;
     let mut skip_wall_thickness = false;
     let mut detail = JsonDetail::Compact;
+    let mut placement = PlacementMode::Auto;
+    let mut spec_path: Option<String> = None;
+    let mut calibration_path: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -301,6 +310,16 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         match flag {
             "--heatmap" => {
                 heatmap_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--placement" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                placement = PlacementMode::parse(v).map_err(CliErr::usage)?;
+            }
+            "--spec" => {
+                spec_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--calibration" => {
+                calibration_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
             }
             "--skip-wall-thickness" => {
                 if inline.is_some() {
@@ -341,6 +360,14 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         .ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
+    let spec_contract = match spec_path.as_deref() {
+        Some(p) => Some(SpecContract::from_path(Path::new(p)).map_err(CliErr::usage)?),
+        None => None,
+    };
+    let calibration = match calibration_path.as_deref() {
+        Some(p) => Some(FitCalibrationProfile::from_path(Path::new(p)).map_err(CliErr::usage)?),
+        None => None,
+    };
 
     let loaded = load_input_path(input_arg)?;
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
@@ -350,9 +377,24 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         layer_height_mm: common.layer_height,
         nozzle_mm: common.nozzle,
         skip_wall_thickness,
+        placement,
         ..Default::default()
     };
-    let report = mm_input.audit(printer, material, &opts);
+    let mut report = mm_input.audit(printer, material, &opts);
+
+    let spec_report = spec_contract.as_ref().map(|contract| {
+        let ctx = SpecEvalContext {
+            printer_id: printer.id,
+            nozzle_mm: common.nozzle.unwrap_or(printer.default_nozzle_mm),
+            material_id: material.id,
+            calibration: calibration.as_ref(),
+        };
+        let sr = verify_spec_on_mesh(&mm_input.to_merged_mesh(), contract, Some(ctx));
+        if !sr.passed {
+            report.printable = false;
+        }
+        sr
+    });
 
     if let Some(ref hm) = heatmap_path {
         let png = mm_input.render_heatmap_png(&report, 512)?;
@@ -367,6 +409,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     unit: &unit,
                     ams_swaps: report.stats.ams_swap_count,
                     purge_grams: report.stats.purge_mass_g,
+                    spec_report: spec_report.as_ref(),
                 };
                 serde_json::to_string_pretty(&payload)
             }
@@ -376,6 +419,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     unit: &unit,
                     ams_swaps: report.stats.ams_swap_count,
                     purge_grams: report.stats.purge_mass_g,
+                    spec_report: spec_report.as_ref(),
                 };
                 serde_json::to_string_pretty(&payload)
             }
@@ -385,6 +429,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
                     unit: &unit,
                     ams_swaps: report.stats.ams_swap_count,
                     purge_grams: report.stats.purge_mass_g,
+                    spec_report: spec_report.as_ref(),
                 };
                 serde_json::to_string_pretty(&payload)
             }
@@ -394,9 +439,10 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
     } else {
         let verdict = if report.printable { "PASS" } else { "FAIL" };
         println!(
-            "{verdict} printer={} material={} size={:.1}x{:.1}x{:.1}mm vol={:.2}cm3 mass={:.1}g time={:.1}min swaps={} purge={:.2}g",
+            "{verdict} printer={} material={} placement={} size={:.1}x{:.1}x{:.1}mm vol={:.2}cm3 mass={:.1}g time={:.1}min swaps={} purge={:.2}g",
             report.printer_id,
             report.material_id,
+            report.checked_pose.mode.as_str(),
             report.stats.size_mm[0],
             report.stats.size_mm[1],
             report.stats.size_mm[2],
@@ -411,6 +457,20 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
         }
         for iss in &report.issues {
             println!("  [{:?}] {}: {}", iss.severity, iss.check, iss.message);
+        }
+        if let Some(ref sr) = spec_report {
+            println!(
+                "  spec: {} (passed={}, failed={}, unchecked={})",
+                if sr.passed { "pass" } else { "fail" },
+                sr.passed_count,
+                sr.failed_count,
+                sr.unchecked_count
+            );
+            for f in &sr.features {
+                if let Some(ref rsn) = f.reason {
+                    println!("    [{:?}] {}: {}", f.status, f.id, rsn);
+                }
+            }
         }
         if let Some(ref hm) = heatmap_path {
             println!("  heatmap: {hm}");
@@ -580,6 +640,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut orient = false;
     let mut include_thumbnail = true;
     let mut modifier_parts: Vec<String> = Vec::new();
+    let mut placement = PlacementMode::Fixed;
 
     let mut i = 0;
     while i < args.len() {
@@ -591,6 +652,10 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
         match flag {
             "--out" | "-o" => {
                 out_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--placement" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                placement = PlacementMode::parse(v).map_err(CliErr::usage)?;
             }
             "--orient" => {
                 if inline.is_some() {
@@ -638,16 +703,38 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
     let unit = loaded.resolve_units_and_scale(common.unit, common.scale)?;
     let mm_input = loaded.try_scaled_to_mm(unit.scale_to_mm)?;
 
+    let dfm_opts = DfmOptions {
+        layer_height_mm: common.layer_height,
+        nozzle_mm: common.nozzle,
+        placement,
+        ..Default::default()
+    };
     let target = if orient {
-        let dfm_opts = DfmOptions {
-            layer_height_mm: common.layer_height,
-            nozzle_mm: common.nozzle,
-            ..Default::default()
-        };
         let (oriented, _) = mm_input.auto_orient_mm(printer, material, &dfm_opts)?;
         oriented
     } else {
         mm_input
+    };
+
+    let bb = target.aabb();
+    let checked_pose = if orient {
+        // Auto-orient already transformed vertices into the checked pose.
+        compute_checked_pose(
+            bb.min.to_array(),
+            bb.max.to_array(),
+            printer,
+            &DfmOptions {
+                placement: PlacementMode::Fixed,
+                ..dfm_opts
+            },
+        )
+    } else {
+        compute_checked_pose(bb.min.to_array(), bb.max.to_array(), printer, &dfm_opts)
+    };
+    let build_transform_mm = if checked_pose.transform_3mf.is_some() {
+        Some(checked_pose.translation_mm)
+    } else {
+        None
     };
 
     let p = Path::new(out_str);
@@ -663,12 +750,12 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
         nozzle_mm: common.nozzle,
         modifier_parts,
         include_thumbnail,
+        build_transform_mm,
     };
 
     let bytes = target.export_to_format_bytes(&ext, printer, material, &opts_3mf)?;
     std::fs::write(p, &bytes).map_err(PrintError::Io)?;
 
-    let bb = target.aabb();
     let sz = bb.size();
     if common.json {
         let payload = ExportJson {
@@ -680,6 +767,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
             printer_id: printer.id,
             material_id: material.id,
             oriented: orient,
+            checked_pose: &checked_pose,
             unit: &unit,
             parts: target.part_count(),
             bbox_min_mm: bb.min.to_array(),
@@ -691,7 +779,7 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
         println!("{s}");
     } else {
         println!(
-            "OK exported '{}' ({} bytes, format={}, parts={}, size={:.1}x{:.1}x{:.1}mm, oriented={})",
+            "OK exported '{}' ({} bytes, format={}, parts={}, size={:.1}x{:.1}x{:.1}mm, oriented={}, placement={})",
             out_str,
             bytes.len(),
             ext,
@@ -699,10 +787,107 @@ fn run_export(args: &[String]) -> Result<ExitCode, CliErr> {
             sz.x,
             sz.y,
             sz.z,
-            orient
+            orient,
+            checked_pose.mode.as_str()
         );
     }
 
+    Ok(ExitCode::Ok)
+}
+
+fn run_fit(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut printer_id = DEFAULT_PRINTER_ID.to_string();
+    let mut material_id: Option<String> = None;
+    let mut nozzle: Option<f64> = None;
+    let mut shaft_mm: Option<f64> = None;
+    let mut clearance_mm: Option<f64> = None;
+    let mut orientation = BoreOrientation::Vertical;
+    let mut calibration_path: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--printer" => printer_id = next_value(args, &mut i, inline, flag)?.to_string(),
+            "--material" => material_id = Some(next_value(args, &mut i, inline, flag)?.to_string()),
+            "--nozzle" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                nozzle = Some(parse_bounded_f64(v, flag, 0.05, 5.0)?);
+            }
+            "--shaft" | "--nominal-shaft" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                shaft_mm = Some(parse_pos_f64(v, flag)?);
+            }
+            "--clearance" | "--radial-clearance" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let val: f64 = v
+                    .parse()
+                    .map_err(|_| CliErr::usage(format!("{flag} requires a finite number")))?;
+                if !val.is_finite() {
+                    return Err(CliErr::usage(format!("{flag} must be finite")));
+                }
+                clearance_mm = Some(val);
+            }
+            "--orientation" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                orientation = BoreOrientation::parse(v).map_err(CliErr::usage)?;
+            }
+            "--calibration" => {
+                calibration_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err(CliErr::usage("--json does not take a value"));
+                }
+                as_json = true;
+                i += 1;
+            }
+            _ => return Err(CliErr::usage(format!("unknown argument '{raw}' for fit"))),
+        }
+    }
+
+    let shaft = shaft_mm.ok_or_else(|| CliErr::usage("fit requires --shaft <mm>"))?;
+    let clearance = clearance_mm.ok_or_else(|| CliErr::usage("fit requires --clearance <mm>"))?;
+    let (printer, material) = resolve_printer_and_material(&printer_id, material_id.as_deref())?;
+    let nozzle_mm = nozzle.unwrap_or(printer.default_nozzle_mm);
+    let profile = match calibration_path.as_deref() {
+        Some(p) => Some(FitCalibrationProfile::from_path(Path::new(p)).map_err(CliErr::usage)?),
+        None => None,
+    };
+
+    let res = resolve_bore_fit(
+        profile.as_ref(),
+        printer.id,
+        nozzle_mm,
+        material.id,
+        orientation,
+        shaft,
+        clearance,
+    )
+    .map_err(CliErr::usage)?;
+
+    if as_json {
+        let s = serde_json::to_string_pretty(&res)
+            .map_err(|e| PrintError::Export(format!("json serialization failed: {e}")))?;
+        println!("{s}");
+    } else {
+        println!(
+            "FIT printer={} nozzle={:.2}mm material={} orientation={} shaft={:.3}mm radial_clearance={:.3}mm target_bore={:.3}mm diametral_correction={} cutter={:.3}mm status={:?}",
+            res.printer_id,
+            res.nozzle_mm,
+            res.material_id,
+            res.orientation.as_str(),
+            res.nominal_shaft_diameter_mm,
+            res.radial_clearance_mm,
+            res.target_finished_bore_diameter_mm,
+            res.diametral_correction_mm
+                .map_or_else(|| "missing".into(), |c| format!("{c:+.3}mm")),
+            res.compensated_cutter_diameter_mm,
+            res.calibration_status
+        );
+    }
     Ok(ExitCode::Ok)
 }
 
@@ -791,17 +976,21 @@ fn run() -> Result<ExitCode, CliErr> {
             Ok(ExitCode::Ok)
         }
         "--mcp" => {
+            let (log_path, root_args) =
+                mcp::extract_log_arg(&args[1..], std::env::var("SCULTA_MCP_LOG").ok())
+                    .map_err(CliErr::usage)?;
             let roots = sculta_core::fs_roots::parse_mcp_root_args(
-                &args[1..],
+                &root_args,
                 std::env::var(sculta_core::fs_roots::ROOT_ENV).ok(),
             )
             .map_err(CliErr::usage)?;
-            mcp::run_mcp_stdio_with_roots(&roots)?;
+            mcp::run_mcp_stdio_with_roots_and_log(&roots, log_path.as_deref())?;
             Ok(ExitCode::Ok)
         }
         "check" => run_check(&args[1..]),
         "orient" => run_orient(&args[1..]),
         "export" => run_export(&args[1..]),
+        "fit" => run_fit(&args[1..]),
         "profiles" => run_profiles(&args[1..]),
         other => Err(CliErr::usage(format!(
             "unknown subcommand '{other}'. Run `sculta-print --help`."

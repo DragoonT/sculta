@@ -45,8 +45,8 @@ fn inspect_checks_each_glb_node_on_its_own() {
     }
 
     let text = String::from_utf8(sculta(&["inspect", glb]).stdout).unwrap();
-    assert!(text.contains("\n  - a: V=34 F=64 WT=ok NM=0 B=0"), "{text}");
-    assert!(text.contains("\n  - b: V=34 F=64 WT=ok NM=0 B=0"), "{text}");
+    assert!(text.contains("\n  - a: V=34 F=48 WT=ok NM=0 B=0"), "{text}");
+    assert!(text.contains("\n  - b: V=34 F=48 WT=ok NM=0 B=0"), "{text}");
     assert_eq!(text.matches("tags:").count(), 1, "{text}");
     // A collision helper must not reappear just because only one visual node remains.
     std::fs::write(script, "base = box(1,1,1)\nUCX_base = box(2,2,2)\n").unwrap();

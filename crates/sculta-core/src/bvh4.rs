@@ -2136,6 +2136,307 @@ impl Bvh4 {
         true
     }
 
+    /// Traverse all leaf slices hit by an axis-aligned ray starting at `origin` along `+axis`
+    /// (`positive == true`) or `-axis` (`positive == false`), where `axis` is `0` (X), `1` (Y),
+    /// or `2` (Z), with transverse AABB padding `pad >= 0`.
+    ///
+    /// `visit_leaf` returns `true` to continue traversal or `false` to abort early (e.g. on first
+    /// occluding hit). Returns `false` iff `visit_leaf` aborted early.
+    #[inline]
+    pub fn traverse_axis_ray(
+        &self,
+        origin: Vec3,
+        axis: usize,
+        positive: bool,
+        pad: f64,
+        mut visit_leaf: impl FnMut(&[u32]) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() || pad.is_nan() {
+            return true;
+        }
+        let rb = &self.root_aabb;
+        let root_hit = match axis {
+            0 => {
+                origin.y >= rb.min.y - pad
+                    && origin.y <= rb.max.y + pad
+                    && origin.z >= rb.min.z - pad
+                    && origin.z <= rb.max.z + pad
+                    && if positive {
+                        rb.max.x >= origin.x - pad
+                    } else {
+                        rb.min.x <= origin.x + pad
+                    }
+            }
+            1 => {
+                origin.x >= rb.min.x - pad
+                    && origin.x <= rb.max.x + pad
+                    && origin.z >= rb.min.z - pad
+                    && origin.z <= rb.max.z + pad
+                    && if positive {
+                        rb.max.y >= origin.y - pad
+                    } else {
+                        rb.min.y <= origin.y + pad
+                    }
+            }
+            _ => {
+                origin.x >= rb.min.x - pad
+                    && origin.x <= rb.max.x + pad
+                    && origin.y >= rb.min.y - pad
+                    && origin.y <= rb.max.y + pad
+                    && if positive {
+                        rb.max.z >= origin.z - pad
+                    } else {
+                        rb.min.z <= origin.z + pad
+                    }
+            }
+        };
+        if !root_hit {
+            return true;
+        }
+
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        if !self.f32_dist_safe
+            || !coords_fit_f32(origin)
+            || !pad.is_finite()
+            || pad.abs() > F32_DIST_SAFE_LIMIT
+        {
+            stack.push(0);
+            while let Some(ni) = stack.pop() {
+                let node = &self.nodes[ni as usize];
+                for lane in 0..4 {
+                    let c = node.child[lane];
+                    if c == EMPTY_CHILD {
+                        continue;
+                    }
+                    let cnt = node.count[lane];
+                    if cnt > 0 {
+                        let s = c as usize;
+                        if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                            return false;
+                        }
+                    } else {
+                        stack.push(c);
+                    }
+                }
+            }
+            return true;
+        }
+
+        let ox_lo = F32x4::splat(f64_to_f32_down(origin.x - pad));
+        let ox_hi = F32x4::splat(f64_to_f32_up(origin.x + pad));
+        let oy_lo = F32x4::splat(f64_to_f32_down(origin.y - pad));
+        let oy_hi = F32x4::splat(f64_to_f32_up(origin.y + pad));
+        let oz_lo = F32x4::splat(f64_to_f32_down(origin.z - pad));
+        let oz_hi = F32x4::splat(f64_to_f32_up(origin.z + pad));
+
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let hit_mask = match (axis, positive) {
+                (0, true) => F32x4::load_slice(&node.max_x)
+                    .ge(ox_lo)
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (0, false) => ox_hi
+                    .ge(F32x4::load_slice(&node.min_x))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (1, true) => F32x4::load_slice(&node.max_y)
+                    .ge(oy_lo)
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (1, false) => oy_hi
+                    .ge(F32x4::load_slice(&node.min_y))
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (_, true) => F32x4::load_slice(&node.max_z)
+                    .ge(oz_lo)
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y))),
+                (_, false) => oz_hi
+                    .ge(F32x4::load_slice(&node.min_z))
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y))),
+            };
+            let mut mask = hit_mask.bitmask();
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let c = node.child[lane];
+                if c == EMPTY_CHILD {
+                    continue;
+                }
+                let cnt = node.count[lane];
+                if cnt > 0 {
+                    let s = c as usize;
+                    if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                        return false;
+                    }
+                } else {
+                    stack.push(c);
+                }
+            }
+        }
+        true
+    }
+
+    /// Walk the BVH against itself so every unordered pair of overlapping leaf slices (padded by
+    /// `eps`) is visited exactly once (#823).
+    ///
+    /// Calls `visit(leaf_a, leaf_b, same_leaf)`. Returning `false` aborts traversal early.
+    /// Returns `true` if traversal completed without aborting.
+    pub fn for_each_self_overlap_leaf_pair(
+        &self,
+        eps: f64,
+        mut visit: impl FnMut(&[u32], &[u32], bool) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() || eps.is_nan() {
+            return true;
+        }
+        #[derive(Clone, Copy)]
+        struct LaneBox {
+            min_x: f32,
+            max_x: f32,
+            min_y: f32,
+            max_y: f32,
+            min_z: f32,
+            max_z: f32,
+            child: u32,
+            count: u32,
+        }
+        #[inline]
+        fn load_lane(node: &BvhNode4, lane: usize) -> LaneBox {
+            LaneBox {
+                min_x: node.min_x[lane],
+                max_x: node.max_x[lane],
+                min_y: node.min_y[lane],
+                max_y: node.max_y[lane],
+                min_z: node.min_z[lane],
+                max_z: node.max_z[lane],
+                child: node.child[lane],
+                count: node.count[lane],
+            }
+        }
+        #[inline]
+        fn lane_overlap_mask(a: LaneBox, node_b: &BvhNode4, eps: f64) -> u8 {
+            let qmin_x = F32x4::splat(f64_to_f32_down(a.min_x as f64 - eps));
+            let qmax_x = F32x4::splat(f64_to_f32_up(a.max_x as f64 + eps));
+            let qmin_y = F32x4::splat(f64_to_f32_down(a.min_y as f64 - eps));
+            let qmax_y = F32x4::splat(f64_to_f32_up(a.max_y as f64 + eps));
+            let qmin_z = F32x4::splat(f64_to_f32_down(a.min_z as f64 - eps));
+            let qmax_z = F32x4::splat(f64_to_f32_up(a.max_z as f64 + eps));
+            F32x4::load_slice(&node_b.max_x)
+                .ge(qmin_x)
+                .and(qmax_x.ge(F32x4::load_slice(&node_b.min_x)))
+                .and(F32x4::load_slice(&node_b.max_y).ge(qmin_y))
+                .and(qmax_y.ge(F32x4::load_slice(&node_b.min_y)))
+                .and(F32x4::load_slice(&node_b.max_z).ge(qmin_z))
+                .and(qmax_z.ge(F32x4::load_slice(&node_b.min_z)))
+                .bitmask()
+        }
+        enum Task {
+            Same(u32),
+            Pair(LaneBox, LaneBox),
+        }
+
+        let mut stack: Vec<Task> = Vec::with_capacity(64);
+        stack.push(Task::Same(0));
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Same(ni) => {
+                    let node = &self.nodes[ni as usize];
+                    for a in 0..4usize {
+                        if node.child[a] == EMPTY_CHILD {
+                            continue;
+                        }
+                        let la = load_lane(node, a);
+                        if la.count > 0 {
+                            let s = la.child as usize;
+                            let sl = &self.indices[s..s + la.count as usize];
+                            if !visit(sl, sl, true) {
+                                return false;
+                            }
+                        } else {
+                            stack.push(Task::Same(la.child));
+                        }
+                        let mut mask = lane_overlap_mask(la, node, eps) & (!((1u8 << (a + 1)) - 1));
+                        while mask != 0 {
+                            let b = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if node.child[b] != EMPTY_CHILD {
+                                stack.push(Task::Pair(la, load_lane(node, b)));
+                            }
+                        }
+                    }
+                }
+                Task::Pair(a, b) => match (a.count > 0, b.count > 0) {
+                    (true, true) => {
+                        let sa = a.child as usize;
+                        let sb = b.child as usize;
+                        let sla = &self.indices[sa..sa + a.count as usize];
+                        let slb = &self.indices[sb..sb + b.count as usize];
+                        if !visit(sla, slb, false) {
+                            return false;
+                        }
+                    }
+                    (true, false) => {
+                        let nb = &self.nodes[b.child as usize];
+                        let mut mask = lane_overlap_mask(a, nb, eps);
+                        while mask != 0 {
+                            let j = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if nb.child[j] != EMPTY_CHILD {
+                                stack.push(Task::Pair(a, load_lane(nb, j)));
+                            }
+                        }
+                    }
+                    (false, true) => {
+                        let na = &self.nodes[a.child as usize];
+                        let mut mask = lane_overlap_mask(b, na, eps);
+                        while mask != 0 {
+                            let i = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if na.child[i] != EMPTY_CHILD {
+                                stack.push(Task::Pair(load_lane(na, i), b));
+                            }
+                        }
+                    }
+                    (false, false) => {
+                        let na = &self.nodes[a.child as usize];
+                        let nb = &self.nodes[b.child as usize];
+                        for i in 0..4usize {
+                            if na.child[i] == EMPTY_CHILD {
+                                continue;
+                            }
+                            let la = load_lane(na, i);
+                            let mut mask = lane_overlap_mask(la, nb, eps);
+                            while mask != 0 {
+                                let j = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                if nb.child[j] != EMPTY_CHILD {
+                                    stack.push(Task::Pair(la, load_lane(nb, j)));
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        true
+    }
+
     /// Traverse all leaf slices hit by a positive-octant ray (`inv_dir > 0` on all 3 axes) with
     /// pre-shifted origin bounds `p_lo = p + pad`, `p_hi = p - pad`.
     ///
@@ -2317,7 +2618,7 @@ impl Bvh4 {
 
             // Push farthest internal children first so the closest child pops next, re-filtering
             // against any `*best_d2` improvement discovered in sibling leaves above.
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sort_farthest_first(&mut internal);
             for (c, lb) in internal {
                 if if allow_equal {
                     lb <= *best_d2
@@ -2650,12 +2951,24 @@ impl Bvh4 {
                     internal.push((c, lb));
                 }
             }
-            internal.sort_by(|a, b| b.1.total_cmp(&a.1));
+            sort_farthest_first(&mut internal);
             for (c, lb) in internal {
                 if lb <= *best_t {
                     stack.push((c, lb));
                 }
             }
+        }
+    }
+}
+
+/// Stable descending sort of at most four `(child, lower bound)` entries.
+#[inline]
+fn sort_farthest_first(lanes: &mut [(u32, f64)]) {
+    for i in 1..lanes.len() {
+        let mut j = i;
+        while j > 0 && lanes[j].1.total_cmp(&lanes[j - 1].1).is_gt() {
+            lanes.swap(j, j - 1);
+            j -= 1;
         }
     }
 }
