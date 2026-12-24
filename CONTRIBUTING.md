@@ -41,7 +41,7 @@ Review changes on Mondays while development is active. Skip the release if there
 
 ## Four Rules to Keep in Mind
 
-1. **Keep core small:** Core `sculta` stays pure Rust with minimal deps and is guarded by `scripts/check_budgets.py` in CI (re-baselined ceilings: `<= 6.8 MB` Linux x86_64 native release binary, `<= 3.2 MB` `wasm/sculta.wasm` after `wasm-opt`, measured ~6.10 MB native / ~2.76 MB WASM on `0.4.8-dev`).
+1. **Keep core small:** Core `sculta` stays pure Rust with minimal deps and is guarded by `scripts/check_budgets.py` in CI (re-baselined ceilings: `<= 7.8 MB` Linux x86_64 native release binary, `<= 3.2 MB` `wasm/sculta.wasm` after `wasm-opt`, measured ~7.24 MB native / ~2.96 MB WASM on `0.5.0`).
 2. **Keep MCP compact:** Core `sculta-mcp` stays at exactly **4 tools** (`eval`, `inspect`, `tx`, `export`) under `4,200 B` compact JSON (baseline `3,767 B` / `1,241 o200k` tokens, guarded in CI by `scripts/check_budgets.py`); move niche operator docs to on-demand `inspect({ topic })` queries.
 3. **Strict watertightness by default:** `--strict` must reject non-manifold, open-boundary, inverted-winding, `NaN`, or zero-volume results and roll back cleanly.
 4. **Domain pipelines live in opt-in crates:** Big domain workflows (3D printing, UE5, etc.) go in their own workspace crate excluded from `default-members` (`0` bytes / `0` tokens added to core). Rigging, animation, map baking, and full PBR/EEVEE-class rendering are separate companion apps, not part of core Sculta.

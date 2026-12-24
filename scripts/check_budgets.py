@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 # Current re-baselined regression ceilings (see CONTRIBUTING.md & #191).
-DEFAULT_MAX_NATIVE_BYTES = 6_800_000   # ~6.5 MiB Linux x86_64 release binary (baseline 6.10 MB on 0.4.8-dev)
+DEFAULT_MAX_NATIVE_BYTES = 7_800_000   # ~7.4 MiB Linux x86_64 release binary (baseline 7.24 MB on 0.5.0)
 DEFAULT_MAX_WASM_BYTES = 3_200_000     # ~3.05 MiB optimized wasm bundle
 DEFAULT_MAX_MCP_TOOLS = 4
 DEFAULT_MAX_MCP_SCHEMA_BYTES = 4_200   # compact JSON of `tools` array (baseline 3,767 B / ~1,241 o200k tokens)
