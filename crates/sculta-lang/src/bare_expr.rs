@@ -25,10 +25,13 @@ pub(crate) fn mark_provenance(
             scene.mark_consumed_operand(&src_name);
         }
     }
-    let dst_bb = scene.get_part(dst).ok().map(|p| p.aabb());
+    if refined.is_empty() {
+        return;
+    }
+    let dst_bb = scene.try_get_part(dst).map(|p| p.aabb());
     for ref_name in refined {
         if ref_name != dst {
-            if let (Some(dbb), Ok(src)) = (dst_bb, scene.get_part(&ref_name)) {
+            if let (Some(dbb), Some(src)) = (dst_bb, scene.try_get_part(&ref_name)) {
                 if dbb.is_valid() && src.aabb().overlaps(&dbb, 0.0) {
                     scene.mark_consumed_operand(&ref_name);
                 }

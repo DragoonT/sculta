@@ -5,11 +5,13 @@
 //! bores/bosses, symmetry, and wall thickness without blind coordinate guesswork.
 
 use crate::analytic::AnalyticSurface;
+use crate::bvh4::Bvh4;
+use crate::import::pos_key_hash;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
 /// A merged coplanar face region (e.g. a flat mounting face, plate top/bottom, or flange wall).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,7 +345,13 @@ fn fit_circle_2d(pts: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
 }
 
 fn build_face_adjacency(mesh: &PolyMesh, face_valid: &[bool]) -> Vec<Vec<usize>> {
-    let mut edge_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    if nv == 0 || nf == 0 {
+        return face_adj;
+    }
+    let mut counts = vec![0u32; nv + 1];
     for (fi, f) in mesh.faces.iter().enumerate() {
         if !face_valid[fi] {
             continue;
@@ -351,30 +359,94 @@ fn build_face_adjacency(mesh: &PolyMesh, face_valid: &[bool]) -> Vec<Vec<usize>>
         let n = f.verts.len();
         for i in 0..n {
             let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u == v {
-                continue;
+            let v = if i + 1 < n { f.verts[i + 1] } else { f.verts[0] };
+            if u != v {
+                counts[u.min(v) + 1] += 1;
             }
-            let key = if u < v { (u, v) } else { (v, u) };
-            edge_faces.entry(key).or_default().push(fi);
         }
     }
-    let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); mesh.faces.len()];
-    for faces in edge_faces.values() {
-        for i in 0..faces.len() {
-            for j in (i + 1)..faces.len() {
-                let a = faces[i];
-                let b = faces[j];
+    let mut total = 0u32;
+    for c in &mut counts[1..] {
+        let sz = *c;
+        *c = total;
+        total += sz;
+    }
+    if total == 0 {
+        return face_adj;
+    }
+    let mut buckets = vec![[0u32; 2]; total as usize];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if !face_valid[fi] {
+            continue;
+        }
+        let n = f.verts.len();
+        let fi32 = fi as u32;
+        for i in 0..n {
+            let u = f.verts[i];
+            let v = if i + 1 < n { f.verts[i + 1] } else { f.verts[0] };
+            if u != v {
+                let (lo, hi) = if u < v { (u, v as u32) } else { (v, u as u32) };
+                let pos = counts[lo + 1] as usize;
+                counts[lo + 1] = (pos + 1) as u32;
+                buckets[pos] = [hi, fi32];
+            }
+        }
+    }
+    for lo in 0..nv {
+        let start = counts[lo] as usize;
+        let end = counts[lo + 1] as usize;
+        let len = end - start;
+        if len <= 1 {
+            continue;
+        }
+        let slice = &mut buckets[start..end];
+        if len <= 16 {
+            for i in 1..len {
+                let cur = slice[i];
+                let mut j = i;
+                while j > 0 && slice[j - 1][0] > cur[0] {
+                    slice[j] = slice[j - 1];
+                    j -= 1;
+                }
+                slice[j] = cur;
+            }
+        } else {
+            slice.sort_unstable_by_key(|e| e[0]);
+        }
+        let mut i = 0;
+        while i < len {
+            let hi = slice[i][0];
+            let mut j = i + 1;
+            while j < len && slice[j][0] == hi {
+                j += 1;
+            }
+            if j - i == 2 {
+                let a = slice[i][1] as usize;
+                let b = slice[i + 1][1] as usize;
                 if a != b {
                     face_adj[a].push(b);
                     face_adj[b].push(a);
                 }
+            } else if j - i > 2 {
+                for p in i..j {
+                    let a = slice[p][1] as usize;
+                    for &entry in &slice[p + 1..j] {
+                        let b = entry[1] as usize;
+                        if a != b {
+                            face_adj[a].push(b);
+                            face_adj[b].push(a);
+                        }
+                    }
+                }
             }
+            i = j;
         }
     }
     for nb in &mut face_adj {
-        nb.sort_unstable();
-        nb.dedup();
+        if nb.len() > 1 {
+            nb.sort_unstable();
+            nb.dedup();
+        }
     }
     face_adj
 }
@@ -649,6 +721,20 @@ fn detect_cylinders(
     let mut cylinders =
         detect_analytic_cylinders(mesh, patch_of_face, face_valid, face_c, diag, &mut claimed);
 
+    // Reusable scratch buffers + epoch-stamped membership to avoid per-patch HashSet/Vec allocs.
+    let mut in_cluster = vec![0u32; np];
+    let mut epoch = 0u32;
+    let mut cluster: Vec<usize> = Vec::with_capacity(64);
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(64);
+    let mut vert_ids: Vec<usize> = Vec::with_capacity(128);
+    let mut pts_2d: Vec<(f64, f64)> = Vec::with_capacity(128);
+    let mut angles: Vec<f64> = Vec::with_capacity(64);
+    let mut gaps: Vec<f64> = Vec::with_capacity(64);
+    // Cache rejected `(init_axis, safe_axis_margin, claimed_gen)` per patch so symmetric rings
+    // (such as latitude/longitude bands on spheres) are never re-grown 48x with the same axis.
+    let mut rejected: Vec<Option<(Vec3, f64, u32)>> = vec![None; np];
+    let mut claimed_gen = 0u32;
+
     for p0 in 0..np {
         if claimed[p0] {
             continue;
@@ -672,32 +758,67 @@ fn detect_cylinders(
             continue;
         };
 
+        // If an earlier rejected cluster already contained `p0` with an axis within the
+        // provably-invariant margin (and no patches were claimed since), the undirected BFS
+        // produces the exact same cluster and rejection.
+        if let Some((prev_axis, safe_margin, gen)) = rejected[p0] {
+            if gen == claimed_gen && (init_axis - prev_axis).len_sq() < safe_margin * safe_margin {
+                continue;
+            }
+        }
+
         // Grow connected patch cluster whose normals stay perpendicular to `init_axis`
         // and transition smoothly across shared edges.
-        let mut cluster_set: HashSet<usize> = HashSet::new();
-        let mut cluster: Vec<usize> = Vec::new();
-        let mut queue = VecDeque::new();
-        cluster_set.insert(p0);
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            in_cluster.fill(0);
+            epoch = 1;
+        }
+        cluster.clear();
+        queue.clear();
+        in_cluster[p0] = epoch;
         queue.push_back(p0);
+        let mut axis_margin = f64::INFINITY;
 
         while let Some(cur) = queue.pop_front() {
             cluster.push(cur);
             for &nb in &patch_adj[cur] {
-                if claimed[nb] || cluster_set.contains(&nb) {
+                if claimed[nb] || in_cluster[nb] == epoch {
                     continue;
                 }
-                if patches[nb].normal.dot(init_axis).abs() > 0.05 {
+                let ad = patches[nb].normal.dot(init_axis).abs();
+                let diff = (ad - 0.05).abs();
+                if diff < axis_margin {
+                    axis_margin = diff;
+                }
+                if ad > 0.05 {
                     continue;
                 }
                 let dot = patches[cur].normal.dot(patches[nb].normal);
                 if dot >= min_cos {
-                    cluster_set.insert(nb);
+                    in_cluster[nb] = epoch;
                     queue.push_back(nb);
                 }
             }
         }
 
+        let record_reject = |cluster: &[usize],
+                             rejected: &mut [Option<(Vec3, f64, u32)>],
+                             init_axis: Vec3,
+                             axis_margin: f64,
+                             claimed_gen: u32| {
+            // `|n · (a' - a)| <= |a' - a|`, so any `a'` within `0.25 * min_margin` preserves
+            // every `|n · a| <= 0.05` branch strictly; also cap at `1e-4` so refined axis matches.
+            let safe_m = (axis_margin * 0.25).min(1e-7);
+            if safe_m > 0.0 {
+                for &pid in cluster {
+                    rejected[pid] = Some((init_axis, safe_m, claimed_gen));
+                }
+            }
+        };
+
         if cluster.len() < 5 {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
             continue;
         }
 
@@ -705,7 +826,7 @@ fn detect_cylinders(
         let mut axis_acc = Vec3::ZERO;
         for &a in &cluster {
             for &b in &patch_adj[a] {
-                if b > a && cluster_set.contains(&b) {
+                if b > a && in_cluster[b] == epoch {
                     let cross = patches[a].normal.cross(patches[b].normal);
                     if cross.len_sq() > 1e-10 {
                         let aligned = if cross.dot(init_axis) < 0.0 {
@@ -726,114 +847,12 @@ fn detect_cylinders(
 
         // Re-verify all patches remain perpendicular to the refined axis.
         if cluster.iter().any(|&p| patches[p].normal.dot(axis).abs() > 0.06) {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
             continue;
         }
 
-        // Orthonormal 2D basis (u, v) perpendicular to axis.
-        let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-        let u = ref_v.cross(axis).normalized();
-        let v = axis.cross(u);
-
-        // Gather unique vertices in cluster and project to (x, y, t).
-        let mut vert_ids: Vec<usize> = Vec::new();
-        let mut face_count = 0usize;
-        for &pid in &cluster {
-            face_count += patches[pid].faces.len();
-            for &fi in &patches[pid].faces {
-                vert_ids.extend_from_slice(&mesh.faces[fi].verts);
-            }
-        }
-        vert_ids.sort_unstable();
-        vert_ids.dedup();
-        if vert_ids.len() < 6 {
-            continue;
-        }
-
-        let mut pts_2d: Vec<(f64, f64)> = Vec::with_capacity(vert_ids.len());
-        let mut t_min = f64::INFINITY;
-        let mut t_max = f64::NEG_INFINITY;
-        for &vi in &vert_ids {
-            let p = mesh.verts[vi];
-            pts_2d.push((p.dot(u), p.dot(v)));
-            let t = p.dot(axis);
-            t_min = t_min.min(t);
-            t_max = t_max.max(t);
-        }
-        let height = t_max - t_min;
-        if !height.is_finite() || height <= 1e-5 * diag {
-            continue;
-        }
-
-        let Some((cx, cy, radius)) = fit_circle_2d(&pts_2d) else {
-            continue;
-        };
-        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag {
-            continue;
-        }
-
-        // Radial fit verification against all cluster vertices.
-        let max_tol = (0.04 * radius).max(1e-4 * diag);
-        let rms_tol = (0.02 * radius).max(5e-5 * diag);
-        let mut sum_sq = 0.0;
-        let mut max_err = 0.0f64;
-        for &(x, y) in &pts_2d {
-            let err = ((x - cx).hypot(y - cy) - radius).abs();
-            max_err = max_err.max(err);
-            sum_sq += err * err;
-        }
-        let rms = (sum_sq / (pts_2d.len() as f64)).sqrt();
-        if max_err > max_tol || rms > rms_tol {
-            continue;
-        }
-
-        // Compute angular sweep around fitted circle center.
-        let mut angles: Vec<f64> = cluster
-            .iter()
-            .map(|&pid| {
-                let c = patches[pid].centroid;
-                (c.dot(v) - cy).atan2(c.dot(u) - cx)
-            })
-            .collect();
-        angles.sort_by(|a, b| a.total_cmp(b));
-        let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
-        for i in 0..angles.len() {
-            let gap = if i + 1 < angles.len() {
-                angles[i + 1] - angles[i]
-            } else {
-                std::f64::consts::TAU + angles[0] - angles[i]
-            };
-            gaps.push(gap.max(0.0));
-        }
-        gaps.sort_by(|a, b| a.total_cmp(b));
-        let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
-        let med_gap = gaps[gaps.len() / 2];
-        let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
-        // Chamfered boxes can fit a circle at their corners but not across the
-        // flat faces. On a coarse full ring, allow for the distance from a
-        // regular facet midpoint to the circle (the sagitta).
-        let centroid_tol = if is_full_ring {
-            let half_angle = std::f64::consts::PI / cluster.len() as f64;
-            max_tol.max(radius * (1.0 - half_angle.cos()) + 1e-4 * diag)
-        } else {
-            max_tol
-        };
-        if cluster.iter().any(|&pid| {
-            let c = patches[pid].centroid;
-            let r = (c.dot(u) - cx).hypot(c.dot(v) - cy);
-            (r - radius).abs() > centroid_tol
-        }) {
-            continue;
-        }
-        let arc_deg = if is_full_ring {
-            360.0
-        } else {
-            (360.0 - max_gap.to_degrees() + med_gap.to_degrees()).clamp(0.0, 360.0)
-        };
-        if arc_deg < 175.0 {
-            continue;
-        }
-
-        // Guard against equatorial bands on spheres and curved-axis tube slices on tori.
+        // Guard against curved-axis tube slices on tori before circle fitting / atan2 sorting,
+        // and precompute `smooth_tilted_neighbors` for the sphere-equator guard below.
         let smooth_tilt_cos = 25.0_f64.to_radians().cos();
         let mut smooth_tilted_neighbors = 0usize;
         let mut pos_axial_bend = 0usize;
@@ -841,7 +860,7 @@ fn detect_cylinders(
         for &pid in &cluster {
             let mut has_tilted = false;
             for &nb in &patch_adj[pid] {
-                if cluster_set.contains(&nb) {
+                if in_cluster[nb] == epoch {
                     continue;
                 }
                 let n_ax = patches[nb].normal.dot(axis);
@@ -860,11 +879,120 @@ fn detect_cylinders(
                 smooth_tilted_neighbors += 1;
             }
         }
-        // Mixed +/- axial curvature across the ring boundary indicates a curved tube/torus;
-        // short bands with mostly smooth tilted neighbors indicate a sphere equator strip.
-        if (pos_axial_bend >= 2 && neg_axial_bend >= 2)
-            || (smooth_tilted_neighbors * 2 >= cluster.len() && height < 0.35 * radius)
-        {
+        if pos_axial_bend >= 2 && neg_axial_bend >= 2 {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        // Orthonormal 2D basis (u, v) perpendicular to axis.
+        let ref_v = if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let u = ref_v.cross(axis).normalized();
+        let v = axis.cross(u);
+
+        // Gather unique vertices in cluster and project to (x, y, t).
+        vert_ids.clear();
+        let mut face_count = 0usize;
+        for &pid in &cluster {
+            face_count += patches[pid].faces.len();
+            for &fi in &patches[pid].faces {
+                vert_ids.extend_from_slice(&mesh.faces[fi].verts);
+            }
+        }
+        vert_ids.sort_unstable();
+        vert_ids.dedup();
+        if vert_ids.len() < 6 {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        pts_2d.clear();
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for &vi in &vert_ids {
+            let p = mesh.verts[vi];
+            pts_2d.push((p.dot(u), p.dot(v)));
+            let t = p.dot(axis);
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+        }
+        let height = t_max - t_min;
+        if !height.is_finite() || height <= 1e-5 * diag {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        let Some((cx, cy, radius)) = fit_circle_2d(&pts_2d) else {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        };
+        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        // Short bands with mostly smooth tilted neighbors indicate a sphere equator strip.
+        if smooth_tilted_neighbors * 2 >= cluster.len() && height < 0.35 * radius {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        // Radial fit verification against all cluster vertices.
+        let max_tol = (0.04 * radius).max(1e-4 * diag);
+        let rms_tol = (0.02 * radius).max(5e-5 * diag);
+        let mut sum_sq = 0.0;
+        let mut max_err = 0.0f64;
+        for &(x, y) in &pts_2d {
+            let err = ((x - cx).hypot(y - cy) - radius).abs();
+            max_err = max_err.max(err);
+            sum_sq += err * err;
+        }
+        let rms = (sum_sq / (pts_2d.len() as f64)).sqrt();
+        if max_err > max_tol || rms > rms_tol {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+
+        // Compute angular sweep around fitted circle center.
+        angles.clear();
+        for &pid in &cluster {
+            let c = patches[pid].centroid;
+            angles.push((c.dot(v) - cy).atan2(c.dot(u) - cx));
+        }
+        angles.sort_by(|a, b| a.total_cmp(b));
+        gaps.clear();
+        for i in 0..angles.len() {
+            let gap = if i + 1 < angles.len() {
+                angles[i + 1] - angles[i]
+            } else {
+                std::f64::consts::TAU + angles[0] - angles[i]
+            };
+            gaps.push(gap.max(0.0));
+        }
+        gaps.sort_by(|a, b| a.total_cmp(b));
+        let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
+        let med_gap = gaps[gaps.len() / 2];
+        let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
+        let centroid_tol = if is_full_ring {
+            let half_angle = std::f64::consts::PI / cluster.len() as f64;
+            max_tol.max(radius * (1.0 - half_angle.cos()) + 1e-4 * diag)
+        } else {
+            max_tol
+        };
+        if cluster.iter().any(|&pid| {
+            let c = patches[pid].centroid;
+            let r = (c.dot(u) - cx).hypot(c.dot(v) - cy);
+            (r - radius).abs() > centroid_tol
+        }) {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
+            continue;
+        }
+        let arc_deg = if is_full_ring {
+            360.0
+        } else {
+            (360.0 - max_gap.to_degrees() + med_gap.to_degrees()).clamp(0.0, 360.0)
+        };
+        if arc_deg < 175.0 {
+            record_reject(&cluster, &mut rejected, init_axis, axis_margin, claimed_gen);
             continue;
         }
 
@@ -886,6 +1014,7 @@ fn detect_cylinders(
         for &pid in &cluster {
             claimed[pid] = true;
         }
+        claimed_gen = claimed_gen.wrapping_add(1);
         cylinders.push(CylindricalFeature {
             kind,
             axis_label: axis_label(axis),
@@ -975,6 +1104,140 @@ fn face_surface_point(mesh: &PolyMesh, fi: usize, centroid: Vec3, tolerance: f64
     largest.unwrap_or(centroid)
 }
 
+/// Compact flat spatial hash grid mapping `(i64, i64, i64)` cells to vertex index slices.
+struct FlatCellGrid {
+    /// Open-addressed slot stores `cell_id + 1` (`0` = empty).
+    slots: Vec<u32>,
+    mask: usize,
+    cell_keys: Vec<[i64; 3]>,
+    cell_head: Vec<u32>,
+    next_vert: Vec<u32>,
+}
+
+impl FlatCellGrid {
+    fn build(verts: &[Vec3], center: Vec3, inv_cell: f64) -> Self {
+        let nv = verts.len();
+        let cap = (nv.saturating_mul(2)).max(64).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        let mut cell_keys: Vec<[i64; 3]> = Vec::with_capacity(nv);
+        let mut cell_head: Vec<u32> = Vec::with_capacity(nv);
+        let mut next_vert = vec![u32::MAX; nv];
+
+        for (vi, &v) in verts.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let rel = v - center;
+            let key = [
+                (rel.x * inv_cell).floor() as i64,
+                (rel.y * inv_cell).floor() as i64,
+                (rel.z * inv_cell).floor() as i64,
+            ];
+            let mut idx = (pos_key_hash(key[0] as u64, key[1] as u64, key[2] as u64) as usize) & mask;
+            let cid = loop {
+                let s = slots[idx];
+                if s == 0 {
+                    let id = cell_keys.len();
+                    cell_keys.push(key);
+                    cell_head.push(u32::MAX);
+                    slots[idx] = (id + 1) as u32;
+                    break id;
+                }
+                let id = (s - 1) as usize;
+                if cell_keys[id] == key {
+                    break id;
+                }
+                idx = (idx + 1) & mask;
+            };
+            next_vert[vi] = cell_head[cid];
+            cell_head[cid] = vi as u32;
+        }
+        Self {
+            slots,
+            mask,
+            cell_keys,
+            cell_head,
+            next_vert,
+        }
+    }
+
+    #[inline]
+    fn lookup_head(&self, key: [i64; 3]) -> u32 {
+        let mut idx = (pos_key_hash(key[0] as u64, key[1] as u64, key[2] as u64) as usize) & self.mask;
+        loop {
+            let s = self.slots[idx];
+            if s == 0 {
+                return u32::MAX;
+            }
+            let id = (s - 1) as usize;
+            if self.cell_keys[id] == key {
+                return self.cell_head[id];
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+struct FeatureTri {
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    normal: Vec3,
+    non_degen: bool,
+    aabb: Aabb,
+}
+
+struct FeatureAccel {
+    tris: Vec<FeatureTri>,
+    bvh: Bvh4,
+}
+
+fn build_feature_accel(mesh: &PolyMesh, face_valid: &[bool]) -> FeatureAccel {
+    let mut tris: Vec<FeatureTri> = Vec::with_capacity(mesh.faces.len() * 2);
+    for (fi, &valid) in face_valid.iter().enumerate().take(mesh.faces.len()) {
+        if !valid {
+            continue;
+        }
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            if a >= mesh.verts.len() || b >= mesh.verts.len() || c >= mesh.verts.len() {
+                continue;
+            }
+            let v0 = mesh.verts[a];
+            let v1 = mesh.verts[b];
+            let v2 = mesh.verts[c];
+            if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+                continue;
+            }
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let n = e1.cross(e2).normalized();
+            let non_degen = n.len_sq() >= 0.5;
+            tris.push(FeatureTri {
+                v0,
+                v1,
+                v2,
+                e1,
+                e2,
+                normal: n,
+                non_degen,
+                aabb: Aabb {
+                    min: v0.min(v1).min(v2),
+                    max: v0.max(v1).max(v2),
+                },
+            });
+        }
+    }
+    let bvh = Bvh4::build(
+        tris.len(),
+        |i| tris[i].aabb,
+        |i| tris[i].aabb.min + tris[i].aabb.max,
+    );
+    FeatureAccel { tris, bvh }
+}
+
 fn detect_symmetry(
     mesh: &PolyMesh,
     face_valid: &[bool],
@@ -982,7 +1245,9 @@ fn detect_symmetry(
     face_c: &[Vec3],
     bb: &Aabb,
     diag: f64,
+    accel: &FeatureAccel,
 ) -> [bool; 3] {
+    let (tris, bvh) = (&accel.tris, &accel.bvh);
     if mesh.verts.is_empty() || !bb.is_valid() {
         return [false; 3];
     }
@@ -990,67 +1255,35 @@ fn detect_symmetry(
     let tol = (1e-3 * diag).max(1e-5);
     let tol2 = tol * tol;
     let inv_cell = 1.0 / tol;
+    let grid = FlatCellGrid::build(&mesh.verts, center, inv_cell);
 
-    let cell_of = |p: Vec3| -> (i64, i64, i64) {
-        let rel = p - center;
-        (
-            (rel.x * inv_cell).floor() as i64,
-            (rel.y * inv_cell).floor() as i64,
-            (rel.z * inv_cell).floor() as i64,
-        )
-    };
-
-    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::with_capacity(mesh.verts.len());
-    for (vi, &v) in mesh.verts.iter().enumerate() {
-        if v.is_finite() {
-            grid.entry(cell_of(v)).or_default().push(vi);
-        }
-    }
-
-    let mut tris_cache: Option<Vec<([Vec3; 3], Aabb)>> = None;
-    let point_on_surface = |p: Vec3, cache: &mut Option<Vec<([Vec3; 3], Aabb)>>| -> bool {
-        let tris = cache.get_or_insert_with(|| {
-            let mut out = Vec::with_capacity(mesh.faces.len() * 2);
-            for (fi, &ok) in face_valid.iter().enumerate() {
-                if !ok {
+    let point_on_surface = |p: Vec3| -> bool {
+        let pbb = Aabb { min: p, max: p };
+        let mut limit = tol2;
+        bvh.traverse_closest(&pbb, &mut limit, true, |leaf, _| {
+            for &ti in leaf {
+                let t = &tris[ti as usize];
+                if p.x < t.aabb.min.x - tol
+                    || p.x > t.aabb.max.x + tol
+                    || p.y < t.aabb.min.y - tol
+                    || p.y > t.aabb.max.y + tol
+                    || p.z < t.aabb.min.z - tol
+                    || p.z > t.aabb.max.z + tol
+                {
                     continue;
                 }
-                for [a, b, c] in mesh.triangulate_face(fi) {
-                    let va = mesh.verts[a];
-                    let vb = mesh.verts[b];
-                    let vc = mesh.verts[c];
-                    out.push((
-                        [va, vb, vc],
-                        Aabb {
-                            min: va.min(vb).min(vc),
-                            max: va.max(vb).max(vc),
-                        },
-                    ));
+                let q = crate::spatial::closest_pt_on_tri(p, t.v0, t.v1, t.v2);
+                if (p - q).len_sq() <= tol2 {
+                    return true;
                 }
             }
-            out
-        });
-        for &(tri, ref tbb) in tris.iter() {
-            if p.x < tbb.min.x - tol
-                || p.x > tbb.max.x + tol
-                || p.y < tbb.min.y - tol
-                || p.y > tbb.max.y + tol
-                || p.z < tbb.min.z - tol
-                || p.z > tbb.max.z + tol
-            {
-                continue;
-            }
-            let q = crate::spatial::closest_pt_on_tri(p, tri[0], tri[1], tri[2]);
-            if (p - q).len_sq() <= tol2 {
-                return true;
-            }
-        }
-        false
+            false
+        })
     };
 
     let v_stride = (mesh.verts.len() / 2048).max(1);
     let f_stride = (mesh.faces.len() / 1024).max(1);
-    let mut check_axis = |axis: usize| -> bool {
+    let check_axis = |axis: usize| -> bool {
         let mirror = |v: Vec3| -> Vec3 {
             match axis {
                 0 => Vec3::new(2.0 * center.x - v.x, v.y, v.z),
@@ -1059,7 +1292,7 @@ fn detect_symmetry(
             }
         };
 
-        // 1. Vertex check (O(V) spatial hash with surface-distance fallback for asymmetric tessellation).
+        // 1. Vertex check (O(V) flat spatial hash with O(log F) BVH surface-distance fallback).
         let mut checked = 0usize;
         let mut misses = 0usize;
         let max_misses = ((mesh.verts.len() / v_stride) / 100).max(2);
@@ -1070,23 +1303,26 @@ fn detect_symmetry(
             }
             let mirrored = mirror(v);
             checked += 1;
-            let (cx, cy, cz) = cell_of(mirrored);
+            let rel = mirrored - center;
+            let cx = (rel.x * inv_cell).floor() as i64;
+            let cy = (rel.y * inv_cell).floor() as i64;
+            let cz = (rel.z * inv_cell).floor() as i64;
             let mut found = false;
             'search: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &ovi in bucket {
-                                if (mesh.verts[ovi] - mirrored).len_sq() <= tol2 {
-                                    found = true;
-                                    break 'search;
-                                }
+                        let mut cur = grid.lookup_head([cx + dx, cy + dy, cz + dz]);
+                        while cur != u32::MAX {
+                            if (mesh.verts[cur as usize] - mirrored).len_sq() <= tol2 {
+                                found = true;
+                                break 'search;
                             }
+                            cur = grid.next_vert[cur as usize];
                         }
                     }
                 }
             }
-            if !found && !point_on_surface(mirrored, &mut tris_cache) {
+            if !found && !point_on_surface(mirrored) {
                 misses += 1;
                 if misses > max_misses {
                     return false;
@@ -1111,7 +1347,7 @@ fn detect_symmetry(
                 continue;
             }
             f_checked += 1;
-            if !point_on_surface(mirror(c), &mut tris_cache) {
+            if !point_on_surface(mirror(c)) {
                 f_misses += 1;
                 if f_misses > max_f_misses {
                     return false;
@@ -1124,46 +1360,8 @@ fn detect_symmetry(
     [check_axis(0), check_axis(1), check_axis(2)]
 }
 
-struct RayTri {
-    v0: Vec3,
-    e1: Vec3,
-    e2: Vec3,
-    normal: Vec3,
-    aabb: Aabb,
-}
-
 #[inline]
-fn ray_hits_aabb(orig: Vec3, dir: Vec3, aabb: &Aabb, t_max: f64) -> bool {
-    let mut tmin = 0.0f64;
-    let mut tmax = t_max;
-    for (o, d, bmin, bmax) in [
-        (orig.x, dir.x, aabb.min.x, aabb.max.x),
-        (orig.y, dir.y, aabb.min.y, aabb.max.y),
-        (orig.z, dir.z, aabb.min.z, aabb.max.z),
-    ] {
-        if d.abs() < 1e-15 {
-            if o < bmin || o > bmax {
-                return false;
-            }
-        } else {
-            let inv = 1.0 / d;
-            let mut t1 = (bmin - o) * inv;
-            let mut t2 = (bmax - o) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-#[inline]
-fn ray_tri_hit(orig: Vec3, dir: Vec3, tri: &RayTri, t_min: f64, t_max: f64) -> Option<f64> {
+fn ray_tri_hit(orig: Vec3, dir: Vec3, tri: &FeatureTri, t_min: f64, t_max: f64) -> Option<f64> {
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
     if det.abs() < 1e-12 {
@@ -1190,47 +1388,16 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, tri: &RayTri, t_min: f64, t_max: f64) -> O
 
 fn estimate_wall_thickness(
     mesh: &PolyMesh,
-    face_valid: &[bool],
     face_n: &[Vec3],
     face_a: &[f64],
     face_c: &[Vec3],
     total_area: f64,
     diag: f64,
+    accel: &FeatureAccel,
 ) -> Option<WallThicknessReport> {
-    let mut tris: Vec<RayTri> = Vec::with_capacity(mesh.faces.len() * 2);
-    for (fi, &valid) in face_valid.iter().enumerate().take(mesh.faces.len()) {
-        if !valid {
-            continue;
-        }
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            if a >= mesh.verts.len() || b >= mesh.verts.len() || c >= mesh.verts.len() {
-                continue;
-            }
-            let v0 = mesh.verts[a];
-            let v1 = mesh.verts[b];
-            let v2 = mesh.verts[c];
-            if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
-                continue;
-            }
-            let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let n = e1.cross(e2).normalized();
-            if n.len_sq() < 0.5 {
-                continue;
-            }
-            tris.push(RayTri {
-                v0,
-                e1,
-                e2,
-                normal: n,
-                aabb: Aabb {
-                    min: v0.min(v1).min(v2),
-                    max: v0.max(v1).max(v2),
-                },
-            });
-        }
-    }
-    if tris.is_empty() {
+    let (tris, bvh) = (&accel.tris, &accel.bvh);
+    let non_degen_count = tris.iter().filter(|t| t.non_degen).count();
+    if non_degen_count == 0 {
         return None;
     }
 
@@ -1251,7 +1418,7 @@ fn estimate_wall_thickness(
     }
     valid_faces.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
 
-    let max_rays = if tris.len() > 20_000 { 64 } else { 128 };
+    let max_rays = if non_degen_count > 20_000 { 64 } else { 128 };
     let mut sample_faces: Vec<usize> = Vec::with_capacity(max_rays);
     if valid_faces.len() <= max_rays {
         sample_faces = valid_faces;
@@ -1276,15 +1443,18 @@ fn estimate_wall_thickness(
 
         let mut best_t = f64::INFINITY;
         let mut best_dot = 0.0;
-        for tri in &tris {
-            if !ray_hits_aabb(orig, dir, &tri.aabb, best_t) {
-                continue;
+        bvh.traverse_ray_ordered(orig, dir, 0.0, &mut best_t, |leaf, cur_best_t| {
+            for &ti in leaf {
+                let tri = &tris[ti as usize];
+                if !tri.non_degen {
+                    continue;
+                }
+                if let Some(t) = ray_tri_hit(orig, dir, tri, eps, *cur_best_t) {
+                    *cur_best_t = t;
+                    best_dot = tri.normal.dot(fn0);
+                }
             }
-            if let Some(t) = ray_tri_hit(orig, dir, tri, eps, best_t) {
-                best_t = t;
-                best_dot = tri.normal.dot(fn0);
-            }
-        }
+        });
         if best_t.is_finite() && best_dot < -0.5 {
             distances.push(best_t + eps);
         }
@@ -1417,9 +1587,10 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
             }
         })
         .collect();
-    let symmetry = detect_symmetry(mesh, &face_valid, &face_a, &surface_c, &bb, diag);
+    let feat_accel = build_feature_accel(mesh, &face_valid);
+    let symmetry = detect_symmetry(mesh, &face_valid, &face_a, &surface_c, &bb, diag, &feat_accel);
     let wall_thickness =
-        estimate_wall_thickness(mesh, &face_valid, &face_n, &face_a, &surface_c, total_area, diag);
+        estimate_wall_thickness(mesh, &face_n, &face_a, &surface_c, total_area, diag, &feat_accel);
 
     MeshFeatures {
         bbox_min: bb.min.to_array(),
@@ -1463,4 +1634,34 @@ fn exact_analytic_plane(mesh: &PolyMesh, patch: &CoplanarPatch, diag: f64) -> Op
         }
     }
     Some((n, n.dot(origin)))
+}
+
+#[cfg(test)]
+mod p25_features_tests {
+    use super::*;
+    use crate::boolean::{boolean_op, BoolOp};
+    use crate::primitives::{make_box, make_cylinder, make_sphere};
+
+    #[test]
+    fn bvh_symmetry_wall_thickness_and_cylinder_reject_cache_are_exact() {
+        // Curved UV sphere: rejected-axis cache must still reject all latitude/longitude rings.
+        let sph = make_sphere(1.0, 24, 16, 1);
+        let sf = extract_features(&sph);
+        assert!(sf.cylinders.is_empty());
+        assert_eq!(sf.symmetry, [true, true, true]);
+        let wt = sf.wall_thickness.expect("sphere wall thickness");
+        assert!(wt.min > 1.8 && wt.median < 2.05 && wt.min <= wt.p01 && wt.p01 <= wt.median);
+
+        // Asymmetric holed plate: X symmetry must be false while Y and Z remain true.
+        let plate = make_box(4.0, 2.0, 0.4, 1);
+        let mut hole = make_cylinder(0.3, 1.0, 24, 2);
+        hole.translate(Vec3::new(0.8, 0.0, 0.0));
+        let asym = boolean_op(&plate, &hole, BoolOp::Difference, None, 3).expect("asym hole");
+        let af = extract_features(&asym);
+        assert_eq!(af.symmetry, [false, true, true]);
+        assert_eq!(af.cylinders.len(), 1);
+        assert_eq!(af.cylinders[0].kind, "bore");
+        let awt = af.wall_thickness.expect("plate wall thickness");
+        assert!(awt.min > 0.35 && awt.min <= awt.p01 && awt.p01 <= awt.median);
+    }
 }

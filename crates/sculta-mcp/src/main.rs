@@ -310,9 +310,13 @@ fn export_single_path(
 
     if let Some(format) = PreviewFormat::from_path(&path) {
         let t0 = Instant::now();
-        let mesh = if is_scene { scene.merged_scene_mesh() } else { scene.merged_mesh(part) }
-            .map_err(|e| format!("ERR: {e}"))?;
-        let bytes = render_view_bytes(&mesh, size, view, format).map_err(|e| format!("ERR: {e}"))?;
+        let bytes = if is_scene {
+            scene.render_scene_preview(size, view, Default::default(), format)
+                .map_err(|e| format!("ERR: {e}"))?
+        } else {
+            let mesh = scene.mesh_view(part).map_err(|e| format!("ERR: {e}"))?;
+            render_view_bytes(&mesh, size, view, format).map_err(|e| format!("ERR: {e}"))?
+        };
         std::fs::write(&path, &bytes).map_err(|e| format!("ERR: {e}"))?;
         scene.mark_rendered();
         let side = preview_size(size);

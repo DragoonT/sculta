@@ -312,11 +312,10 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
             }),
         );
     }
-    let mesh = match scene.merged_mesh(part) {
+    let (mesh, inv) = match scene.mesh_view_with_invariants(part) {
         Ok(m) => m,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e.to_string() })),
     };
-    let inv = MeshInvariants::compute(&mesh);
     let out_bytes = match format.as_str() {
         "png" => sculta_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => sculta_core::render::render_blueprint_svg_string_with_unit(&mesh, part.unwrap_or("SCULTA PART"), scene.unit)

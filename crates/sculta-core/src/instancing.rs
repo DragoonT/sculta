@@ -455,23 +455,42 @@ fn compute_mesh_signature(mesh: &PolyMesh) -> MeshSignature {
         }
     }
     for f in &mesh.faces {
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.verts.len() as u64);
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.mat_id as u64);
-        for &vi in &f.verts {
-            topo_uv_hash = fnv_mix(topo_uv_hash, vi as u64);
+        let fv = f.verts.as_slice();
+        topo_uv_hash = fnv_mix(topo_uv_hash, ((fv.len() as u64) << 16) | (f.mat_id as u64));
+        match *fv {
+            [a, b, c] => {
+                topo_uv_hash = fnv_mix(topo_uv_hash, a as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, b as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, c as u64);
+            }
+            [a, b, c, d] => {
+                topo_uv_hash = fnv_mix(topo_uv_hash, a as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, b as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, c as u64);
+                topo_uv_hash = fnv_mix(topo_uv_hash, d as u64);
+            }
+            _ => {
+                for &vi in fv {
+                    topo_uv_hash = fnv_mix(topo_uv_hash, vi as u64);
+                }
+            }
         }
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.uvs.len() as u64);
-        for uv in &f.uvs {
-            let uq = (uv[0] * 1e4).round() as i64 as u64;
-            let vq = (uv[1] * 1e4).round() as i64 as u64;
-            topo_uv_hash = fnv_mix(topo_uv_hash, uq);
-            topo_uv_hash = fnv_mix(topo_uv_hash, vq);
+        if !f.uvs.is_empty() {
+            topo_uv_hash = fnv_mix(topo_uv_hash, (f.uvs.len() as u64) | (1u64 << 62));
+            for uv in &f.uvs {
+                let uq = (uv[0] * 1e4).round() as i64 as u64;
+                let vq = (uv[1] * 1e4).round() as i64 as u64;
+                topo_uv_hash = fnv_mix(topo_uv_hash, uq);
+                topo_uv_hash = fnv_mix(topo_uv_hash, vq);
+            }
         }
-        topo_uv_hash = fnv_mix(topo_uv_hash, f.colors.len() as u64);
-        for c in &f.colors {
-            for &ch in c {
-                let cq = (ch * 1e4).round() as i64 as u64;
-                topo_uv_hash = fnv_mix(topo_uv_hash, cq);
+        if !f.colors.is_empty() {
+            topo_uv_hash = fnv_mix(topo_uv_hash, (f.colors.len() as u64) | (1u64 << 63));
+            for c in &f.colors {
+                for &ch in c {
+                    let cq = (ch * 1e4).round() as i64 as u64;
+                    topo_uv_hash = fnv_mix(topo_uv_hash, cq);
+                }
             }
         }
     }
@@ -562,31 +581,42 @@ enum MatchKind {
 
 /// Recover an exact `Trs` mapping `proto` vertices onto `cand` vertices (`cand ≈ trs(proto)`).
 /// Runs in O(V) with strict full-mesh verification (`max_err <= 1e-4 * diag`).
+type CanonicalFrame = ([usize; 4], [[f64; 3]; 3], f64);
+
 fn solve_trs_between(
     proto: &PolyMesh,
-    proto_frame: Option<([usize; 4], [[f64; 3]; 3], f64)>,
+    proto_diag: f64,
+    proto_frame: &mut Option<Option<CanonicalFrame>>,
     cand: &PolyMesh,
 ) -> Option<(Trs, MatchKind)> {
     let nv = proto.verts.len();
     if nv == 0 || nv != cand.verts.len() || proto.faces.len() != cand.faces.len() {
         return None;
     }
-    // Verify identical face-vertex topology (guards against any 64-bit hash collision)
+    // Verify identical face-vertex topology (guards against any 64-bit hash collision),
+    // avoiding `memcmp` library calls on common 3- and 4-vertex faces.
     for (fa, fb) in proto.faces.iter().zip(&cand.faces) {
-        if fa.verts != fb.verts || fa.mat_id != fb.mat_id {
+        if fa.mat_id != fb.mat_id {
+            return None;
+        }
+        let va = fa.verts.as_slice();
+        let vb = fb.verts.as_slice();
+        let same = match (va, vb) {
+            (&[a0, a1, a2], &[b0, b1, b2]) => a0 == b0 && a1 == b1 && a2 == b2,
+            (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) => a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3,
+            _ => va == vb,
+        };
+        if !same {
             return None;
         }
     }
 
-    let diag = proto_frame
-        .map(|(_, _, d)| d)
-        .unwrap_or_else(|| proto.aabb().size().len())
-        .max(1e-6);
+    let diag = proto_diag.max(1e-6);
     let cand_diag = cand.aabb().size().len().max(1e-6);
     let tol = 1e-4 * diag.max(cand_diag);
     let tol_sq = tol * tol;
 
-    // Fast path 1 & 2: pure translation (including identity)
+    // Fast path 1 & 2: pure translation (including identity) — avoids canonical frame solve.
     let dt = cand.verts[0] - proto.verts[0];
     let mut pure_trans = true;
     for i in 1..nv {
@@ -605,8 +635,9 @@ fn solve_trs_between(
         return Some((Trs::from_translation(dt), kind));
     }
 
-    // General path 3: 4-point canonical frame -> L = B * A^-1, t = q0 - L * p0
-    let ([i0, i1, i2, i3], a_inv, _) = proto_frame?;
+    // General path 3: lazily compute 4-point canonical frame only when non-translation TRS is needed.
+    let frame = *proto_frame.get_or_insert_with(|| select_canonical_frame(proto));
+    let ([i0, i1, i2, i3], a_inv, _) = frame?;
     let p0 = proto.verts[i0];
     let q0 = cand.verts[i0];
     let f1 = cand.verts[i1] - q0;
@@ -679,8 +710,8 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
     struct ProtoEntry<'a> {
         proto_idx: usize,
         mesh: &'a Arc<PolyMesh>,
-        frame: Option<([usize; 4], [[f64; 3]; 3], f64)>,
-        frame_computed: bool,
+        diag: f64,
+        frame: Option<Option<CanonicalFrame>>,
     }
 
     let mut prototypes: Vec<&'a Arc<PolyMesh>> = Vec::new();
@@ -726,11 +757,9 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
             if entry.mesh.materials != node.mesh.materials {
                 continue;
             }
-            if !entry.frame_computed {
-                entry.frame = select_canonical_frame(entry.mesh);
-                entry.frame_computed = true;
-            }
-            if let Some((recovered, kind)) = solve_trs_between(entry.mesh, entry.frame, node.mesh) {
+            if let Some((recovered, kind)) =
+                solve_trs_between(entry.mesh, entry.diag, &mut entry.frame, node.mesh)
+            {
                 if let Some(combined) = node.trs.compose(&recovered) {
                     match kind {
                         MatchKind::Identical => stats.translation_hits += 1,
@@ -758,8 +787,8 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
             bucket.push(ProtoEntry {
                 proto_idx,
                 mesh: node.mesh,
+                diag: node.mesh.aabb().size().len(),
                 frame: None,
-                frame_computed: false,
             });
             instances.push(DedupInstance {
                 name: node.name,

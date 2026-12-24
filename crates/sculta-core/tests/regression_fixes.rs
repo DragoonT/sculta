@@ -22,6 +22,89 @@ fn parse_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
 }
 
 #[test]
+fn flat_normals_follow_mixed_face_offsets_and_repair_late_degeneracy() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = None;
+    mesh.verts = vec![
+        Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z, Vec3::X + Vec3::Z,
+        Vec3::new(2.0, 0.0, 0.5), Vec3::new(0.5, 0.0, 0.0),
+    ];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.add_face(vec![0, 3, 4, 1], 2, None);
+    mesh.add_face(vec![0, 1, 5, 4, 3], 3, None);
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 3, 7, 12]);
+    assert_eq!(&normals[..3], &[Vec3::Z; 3]);
+    assert_eq!(&normals[3..7], &[Vec3::Y; 4]);
+    assert_eq!(&normals[7..], &[-Vec3::Y; 5]);
+
+    // The final face has no normal, even though every preceding face was valid.
+    mesh.add_face(vec![1, 6, 0], 4, None);
+    let (repaired, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 3, 7, 12, 15]);
+    assert_eq!(&repaired[..12], normals.as_slice());
+    assert!(repaired[12..].iter().all(|n| n.z > 0.0 && (n.len() - 1.0).abs() < 1e-12));
+}
+
+#[test]
+fn corner_normals_stay_in_face_order_across_group_cache_evictions() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = Some(1.0);
+    mesh.weighted_normals = true;
+    mesh.verts = vec![Vec3::ZERO, Vec3::X];
+    for i in 0..6 {
+        let angle = std::f64::consts::TAU * i as f64 / 6.0;
+        mesh.verts.push(Vec3::new(0.0, angle.cos(), angle.sin()));
+    }
+    // The first group recurs after one other group and again after five.
+    // Its shared corners also move within the triangle.
+    for (i, group) in [0, 1, 0, 2, 3, 4, 5, 0].into_iter().enumerate() {
+        let mut indices = [0, 1, group + 2];
+        indices.rotate_left(i % 3);
+        mesh.add_face(indices.to_vec(), 1, None);
+    }
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    for fi in 0..mesh.faces.len() {
+        for &n in &normals[offsets[fi]..offsets[fi + 1]] {
+            assert!((n - mesh.face_normal(fi)).len() < 1e-12);
+        }
+    }
+    assert_eq!(normals[0], normals[offsets[2] + 1]);
+    assert_eq!(normals[0], normals[offsets[7] + 2]);
+}
+
+#[test]
+fn identical_smoothing_masks_keep_distinct_fallbacks_when_normals_cancel() {
+    let mut mesh = PolyMesh::new();
+    mesh.smooth_angle_deg = Some(180.0);
+    mesh.weighted_normals = true;
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.add_face(vec![0, 2, 1], 2, None);
+    let (normals, _) = mesh.compute_corner_normals_flat();
+    assert_eq!(&normals[..3], &[Vec3::Z; 3]);
+    assert_eq!(&normals[3..], &[-Vec3::Z; 3]);
+}
+
+#[test]
+fn short_faces_keep_fallback_normals_for_missing_vertices() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::Y, Vec3::Z];
+    mesh.add_face(vec![0, 1, 2], 1, None);
+    mesh.faces.push(sculta_core::Face::new(vec![0, usize::MAX], 2, 0));
+    mesh.faces.push(sculta_core::Face::new(vec![99], 3, 0));
+    for weighted in [true, false] {
+        mesh.weighted_normals = weighted;
+        for angle in [None, Some(35.0)] {
+            mesh.smooth_angle_deg = angle;
+            let (normals, offsets) = mesh.compute_corner_normals_flat();
+            assert_eq!(offsets, [0, 3, 5, 6]);
+            assert_eq!(&normals[3..], &[Vec3::X, Vec3::X, Vec3::Z]);
+        }
+    }
+}
+
+#[test]
 fn weighted_corner_normals_distinguish_edges_from_polygon_diagonals() {
     let normals = |second: usize, tag: Option<&str>| {
         let mut mesh = PolyMesh::new();
@@ -48,6 +131,181 @@ fn weighted_corner_normals_distinguish_edges_from_polygon_diagonals() {
     assert_eq!(edge[1], edge[6]);
     assert_eq!(normals(2, None)[4], Vec3::Z);
     assert_eq!(normals(3, Some("bevel"))[4], Vec3::Z);
+}
+
+#[test]
+fn coplanar_groups_compare_each_triangle_to_the_original_seed() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::new(-1.0, 0.0, 0.001),
+        Vec3::new(0.0, -1.0, 0.0013),
+    ];
+    // Each successive tilt is below the threshold, but the last face is
+    // outside the first face's tolerance. Interleave a degenerate face.
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 2, 2], 2, None);
+    mesh.add_face(smallvec::smallvec![2, 3, 0], 3, None);
+    mesh.add_face(smallvec::smallvec![3, 4, 0], 4, None);
+    let normals = mesh.compute_corner_normals();
+    // Vertices 1 and 4 each see just their own group.
+    assert!((normals[0][1].x - 0.0005).abs() < 1e-9);
+    assert_eq!(normals[0][1].y, 0.0);
+    assert!(normals[3][1].y > 0.001);
+    assert!(normals[1].iter().all(|n| n.is_finite()));
+}
+
+#[test]
+fn weighted_quad_shares_coordinates_without_changing_normal_or_area() {
+    let mut mesh = PolyMesh::new();
+    let origin = Vec3::new(1e6, -2e6, 3e6);
+    mesh.verts = vec![
+        origin,
+        origin + Vec3::X,
+        origin + Vec3::new(1.5, 2.0, 0.5),
+        origin + Vec3::Y,
+        origin + Vec3::Z,
+    ];
+    mesh.add_face(smallvec::smallvec![0, 1, 2, 3], 1, None);
+    mesh.add_face(smallvec::smallvec![1, 0, 4], 2, None);
+    mesh.smooth_angle_deg = Some(180.0);
+    mesh.weighted_normals = true;
+    // Both angles at the shared origin are right angles, so only area
+    // affects the relative weights of the nonplanar quad and triangle.
+    let expected = (mesh.face_normal(0) * mesh.face_area(0)
+        + mesh.face_normal(1) * mesh.face_area(1))
+        .normalized();
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    assert_eq!(offsets, [0, 4, 7]);
+    for i in [0, 5] {
+        assert!((normals[i] - expected).len() < 1e-12);
+    }
+}
+
+#[test]
+fn degenerate_corner_fallback_keeps_area_weights_in_all_shading_modes() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z * 2.0,
+        Vec3::X * 2.0,
+        Vec3::X * 3.0,
+    ];
+    // The two right angles at the origin face +Z and +Y with areas 0.5 and 2.
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 3, 4], 2, None);
+    mesh.add_face(smallvec::smallvec![0, 4, 5], 3, None); // collinear
+    let area_normal = (Vec3::Z + Vec3::Y * 4.0).normalized();
+    for weighted in [true, false] {
+        mesh.weighted_normals = weighted;
+        for smooth in [None, Some(100.0)] {
+            mesh.smooth_angle_deg = smooth;
+            let (normals, offsets) = mesh.compute_corner_normals_flat();
+            assert_eq!(offsets, [0, 3, 6, 9]);
+            assert!((normals[6] - area_normal).len() < 1e-12);
+            let expected = match smooth {
+                None => Vec3::Z,
+                Some(_) if weighted => area_normal,
+                Some(_) => (Vec3::Y + Vec3::Z).normalized(),
+            };
+            assert!((normals[0] - expected).len() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn corner_weights_stay_aligned_across_degenerate_faces() {
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::X + Vec3::Y,
+        Vec3::Z,
+        Vec3::X + Vec3::Z,
+        Vec3::X * 0.5,
+        Vec3::Y,
+    ];
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 5, 1], 2, None); // collinear
+    mesh.add_face(smallvec::smallvec![1, 0, 3, 4], 3, None);
+    mesh.add_face(smallvec::smallvec![0, 3, 6], 4, None);
+    mesh.smooth_angle_deg = Some(100.0);
+
+    // The origin sees 45° of +Z, 90° of +Y and 90° of -X.
+    // The quad has twice the area of either triangle.
+    for weighted in [false, true] {
+        mesh.weighted_normals = weighted;
+        let (normals, offsets) = mesh.compute_corner_normals_flat();
+        assert_eq!(offsets, [0, 3, 6, 10, 13]);
+        let y = if weighted { 4.0 } else { 2.0 };
+        let origin = Vec3::new(-2.0, y, 1.0).normalized();
+        for i in [0, 7, 10] {
+            assert!((normals[i] - origin).len() < 1e-12);
+        }
+        let right = Vec3::new(0.0, y, 2.0).normalized();
+        for i in [1, 6] {
+            assert!((normals[i] - right).len() < 1e-12);
+        }
+    }
+
+    mesh.smooth_angle_deg = None;
+    let (flat, _) = mesh.compute_corner_normals_flat();
+    assert_eq!(flat[0], Vec3::Z);
+    assert_eq!(flat[7], Vec3::Y);
+    assert_eq!(flat[10], -Vec3::X);
+    assert!(flat[3..6].iter().all(|n| n.is_finite()));
+}
+
+#[test]
+fn weighted_normals_keep_the_last_bit_of_a_full_fan() {
+    for count in [64, 65] {
+        let mut mesh = PolyMesh::new();
+        mesh.add_vert(Vec3::ZERO);
+        // The triangles share only the center, keeping their area groups
+        // separate. Only the final triangle tilts.
+        for i in 1..=count {
+            let z = if i == count { 0.25 } else { 0.0 };
+            let a = mesh.add_vert(Vec3::X);
+            let b = mesh.add_vert(Vec3::new(0.0, 1.0, z));
+            mesh.add_face(smallvec::smallvec![0, a, b], 1, None);
+        }
+        let (normals, _) = mesh.compute_corner_normals_flat();
+        assert!(normals[0].y < 0.0);
+
+        // A disconnected bevel forces the general mask path without
+        // changing any of the original faces' contributions.
+        let start = mesh.verts.len();
+        mesh.verts.extend([Vec3::X, Vec3::Y, Vec3::Z]);
+        mesh.add_face(smallvec::smallvec![start, start + 1, start + 2], 2, Some("bevel"));
+        let (general, _) = mesh.compute_corner_normals_flat();
+        assert_eq!(normals, general[..normals.len()]);
+    }
+}
+
+#[test]
+fn weighted_normals_apply_primary_face_across_mask_boundaries() {
+    let mut mesh = PolyMesh::new();
+    mesh.add_vert(Vec3::ZERO);
+    for y in -64..=0 {
+        mesh.add_vert(Vec3::new(1.0, f64::from(y), 0.0));
+    }
+    for i in 1..=64 {
+        mesh.add_face(smallvec::smallvec![0, i, i + 1], 1, Some("bevel"));
+    }
+    // The only primary face at the center is the 65th incident triangle.
+    let end = mesh.add_vert(Vec3::new(1.0, 1.0, 0.2));
+    let primary = mesh.add_face(smallvec::smallvec![0, end - 1, end], 2, None);
+    let expected = mesh.face_normal(primary);
+    let (normals, offsets) = mesh.compute_corner_normals_flat();
+    for &start in &offsets[..mesh.faces.len()] {
+        assert!((normals[start] - expected).len() < 1e-12);
+    }
+    // The outer tip sees only bevel faces.
+    assert_eq!(normals[1], Vec3::Z);
 }
 
 #[test]
@@ -101,6 +359,36 @@ fn test_zero_length_normals_repaired_and_shifted_newell_accurate() {
             }
         }
     }
+}
+
+#[test]
+fn glb_welds_repeated_corners_but_preserves_seams() {
+    let vertex_count = |mesh: &PolyMesh| {
+        let bytes = write_glb_bytes(mesh, true).expect("GLB");
+        let (json, _) = parse_glb(&bytes);
+        let pos = &json["meshes"][0]["primitives"][0]["attributes"]["POSITION"];
+        json["accessors"][pos.as_u64().unwrap() as usize]["count"].as_u64().unwrap()
+    };
+    let mut mesh = PolyMesh::new();
+    mesh.verts = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 1, None);
+    mesh.add_face(smallvec::smallvec![0, 1, 2], 2, None);
+    assert_eq!(vertex_count(&mesh), 3);
+
+    mesh.faces[1].verts.reverse();
+    assert_eq!(vertex_count(&mesh), 6);
+    mesh.faces[1].verts.reverse();
+    for f in &mut mesh.faces {
+        f.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    }
+    mesh.faces[1].uvs[0][0] = 0.25;
+    assert_eq!(vertex_count(&mesh), 4);
+    for f in &mut mesh.faces {
+        f.uvs.clear();
+        f.colors = vec![[1.0; 4]; 3];
+    }
+    mesh.faces[1].colors[1][0] = 0.5;
+    assert_eq!(vertex_count(&mesh), 4);
 }
 
 #[test]

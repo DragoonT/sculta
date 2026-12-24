@@ -78,6 +78,25 @@ fn padded(points: &[Vec3], before: usize, total: usize) -> Vec<Vec3> {
 }
 
 #[test]
+fn weld_order_matches_total_cmp_at_sign_and_payload_boundaries() {
+    let xs = [
+        f64::from_bits(0x7ff8_0000_0000_0002),
+        -0.0,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+        f64::from_bits(0xfff8_0000_0000_0001),
+        0.0,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        -f64::from_bits(1),
+        f64::INFINITY,
+        f64::from_bits(0xfff8_0000_0000_0002),
+    ];
+    // Distinct y coordinates keep every position observable after welding.
+    let points: Vec<_> = xs.iter().enumerate().map(|(i, &x)| Vec3::new(x, i as f64, 0.0)).collect();
+    check(&points, 1e-6);
+}
+
+#[test]
 fn latest_representative_wins_not_nearest() {
     let points = [
         Vec3::new(0.0, -0.6, 0.0),

@@ -121,8 +121,7 @@ pub fn eval_script_with_unit_typed(
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
-    let prev = scene.invariants_map();
-    scene.with_transaction(|sc| {
+    let (_, prev) = scene.with_transaction_observe(|sc| {
         if let Some(unit) = unit {
             sc.unit = unit;
         }
@@ -152,7 +151,7 @@ pub fn eval_script_with_unit_typed(
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     #[cfg(target_arch = "wasm32")]
     let ms = 0.0;
-    let obs = scene.observe(ms, Some(&prev));
+    let obs = scene.observe_with_pre_snapshot(ms, &prev);
     scene.take_notes();
     scene.take_warnings();
     Ok(obs)

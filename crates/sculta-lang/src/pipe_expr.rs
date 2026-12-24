@@ -1,7 +1,6 @@
 //! Expression and list-comprehension helpers for `Sculta-Pipe`.
 
 use crate::pipeline::Val;
-use std::collections::HashMap;
 
 /// Normalizes `-0.0` to `0.0` so zero never prints or exports as `-0`.
 pub(crate) fn no_negative_zero(v: f64) -> f64 {
@@ -53,11 +52,11 @@ fn whole_int(v: f64, ctx: &str) -> Result<i64, String> {
 /// Parses and expands `range(stop)` / `range(start, stop[, step])` for list comprehensions.
 pub(crate) fn expand_range(
     pos: Vec<Val>,
-    kw: HashMap<String, Val>,
+    has_kw: bool,
     max_iters: usize,
     ctx: &str,
 ) -> Result<Vec<Val>, String> {
-    if !kw.is_empty() {
+    if has_kw {
         return Err(format!("{ctx}: range() accepts positional arguments only"));
     }
     let (start, stop, step) = match pos.len() {
@@ -106,6 +105,7 @@ pub(crate) fn expand_range(
 pub(crate) fn expect_comp_list(val: Val, max_iters: usize, ctx: &str) -> Result<Vec<Val>, String> {
     let items = match val {
         Val::List(items) => items,
+        Val::Num3([a, b, c]) => vec![Val::Num(a), Val::Num(b), Val::Num(c)],
         Val::Num(n) => {
             return Err(format!(
                 "{ctx}: expected 'range(...)' or list after 'in', got number '{n}'"
@@ -150,6 +150,8 @@ pub(crate) fn unpack_comp_item(
     match item {
         Val::List(values) if values.len() == want => Ok(values),
         Val::List(values) => Err(format!("{at} has {} values, expected {want}", values.len())),
+        Val::Num3([a, b, c]) if want == 3 => Ok(vec![Val::Num(a), Val::Num(b), Val::Num(c)]),
+        Val::Num3(_) => Err(format!("{at} has 3 values, expected {want}")),
         Val::Num(n) => Err(format!("{at} is number '{n}', expected {want} {unit}")),
         Val::Bool(b) => Err(format!("{at} is bool '{b}', expected {want} {unit}")),
         Val::Str(s) | Val::BareAxis(s) => {

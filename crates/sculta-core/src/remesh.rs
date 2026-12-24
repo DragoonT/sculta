@@ -4,8 +4,8 @@
 use crate::boolean::{boolean_op, BoolOp};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
-use smallvec::smallvec;
+use crate::mesh::{PolyMesh, Tag};
+use smallvec::{smallvec, SmallVec};
 
 /// Fast exact X-scanline Jordan-curve ray-triangle parity voxelizer + Surface Nets dual contourer.
 /// Computes exact triangle crossings per `(y, z)` scanline in O(T * tri_bbox_yz + N^3) — 20x-100x faster
@@ -51,9 +51,10 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     // Collect triangles and project onto `(y, z)`, `(x, z)`, and `(x, y)` scanlines with tiny
     // deterministic jitter so rays never graze exact vertices or edges (SoS parity guarantee!).
-    let mut scanlines: Vec<Vec<(f64, i32)>> = vec![Vec::new(); ny * nz];
-    let mut scan_y: Vec<Vec<f64>> = vec![Vec::new(); nx * nz];
-    let mut scan_z: Vec<Vec<f64>> = vec![Vec::new(); nx * ny];
+    // SmallVec<[_; 4]> keeps nearly all scanline buckets inline (zero per-scanline heap allocs).
+    let mut scanlines: Vec<SmallVec<[(f64, i32); 4]>> = vec![SmallVec::new(); ny * nz];
+    let mut scan_y: Vec<SmallVec<[f64; 4]>> = vec![SmallVec::new(); nx * nz];
+    let mut scan_z: Vec<SmallVec<[f64; 4]>> = vec![SmallVec::new(); nx * ny];
     let eps_x = 1.793e-7 * h;
     let eps_y = 1.137e-7 * h;
     let eps_z = 2.713e-7 * h;
@@ -209,24 +210,32 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     // Monotone interior-only (`false -> true`) repair guarantees termination and keeps the
     // outer padding layer (`0` and `n-1`) strictly `false` (preserving B=0).
     let max_passes = (nx + ny + nz).max(64);
+    let plane_stride = nx * ny;
     for _pass in 0..max_passes {
         let mut changed = false;
         for z in 0..(nz - 1) {
             let z0_in = z >= 1 && z <= nz - 2;
             let z1_in = z < nz - 2;
+            let z0_off = z * plane_stride;
+            let z1_off = z0_off + plane_stride;
             for y in 0..(ny - 1) {
                 let y0_in = y >= 1 && y <= ny - 2;
                 let y1_in = y < ny - 2;
+                let r00 = z0_off + y * nx;
+                let r10 = r00 + nx;
+                let r01 = z1_off + y * nx;
+                let r11 = r01 + nx;
+                let mut mask = ((inside[r00] as u8) << 1)
+                    | ((inside[r10] as u8) << 3)
+                    | ((inside[r01] as u8) << 5)
+                    | ((inside[r11] as u8) << 7);
                 for x in 0..(nx - 1) {
-                    let mut mask = 0u8;
-                    if inside[idx3(x, y, z)] { mask |= 1; }
-                    if inside[idx3(x + 1, y, z)] { mask |= 2; }
-                    if inside[idx3(x, y + 1, z)] { mask |= 4; }
-                    if inside[idx3(x + 1, y + 1, z)] { mask |= 8; }
-                    if inside[idx3(x, y, z + 1)] { mask |= 16; }
-                    if inside[idx3(x + 1, y, z + 1)] { mask |= 32; }
-                    if inside[idx3(x, y + 1, z + 1)] { mask |= 64; }
-                    if inside[idx3(x + 1, y + 1, z + 1)] { mask |= 128; }
+                    let xp = x + 1;
+                    mask = ((mask >> 1) & 0x55)
+                        | ((inside[r00 + xp] as u8) << 1)
+                        | ((inside[r10 + xp] as u8) << 3)
+                        | ((inside[r01 + xp] as u8) << 5)
+                        | ((inside[r11 + xp] as u8) << 7);
                     if MANIFOLD_MASK[mask as usize] {
                         continue;
                     }
@@ -257,14 +266,15 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         sub = (sub - 1) & avail;
                     }
                     if best_add != 0 {
-                        if best_add & 1 != 0 { inside[idx3(x, y, z)] = true; }
-                        if best_add & 2 != 0 { inside[idx3(x + 1, y, z)] = true; }
-                        if best_add & 4 != 0 { inside[idx3(x, y + 1, z)] = true; }
-                        if best_add & 8 != 0 { inside[idx3(x + 1, y + 1, z)] = true; }
-                        if best_add & 16 != 0 { inside[idx3(x, y, z + 1)] = true; }
-                        if best_add & 32 != 0 { inside[idx3(x + 1, y, z + 1)] = true; }
-                        if best_add & 64 != 0 { inside[idx3(x, y + 1, z + 1)] = true; }
-                        if best_add & 128 != 0 { inside[idx3(x + 1, y + 1, z + 1)] = true; }
+                        if best_add & 1 != 0 { inside[r00 + x] = true; }
+                        if best_add & 2 != 0 { inside[r00 + xp] = true; }
+                        if best_add & 4 != 0 { inside[r10 + x] = true; }
+                        if best_add & 8 != 0 { inside[r10 + xp] = true; }
+                        if best_add & 16 != 0 { inside[r01 + x] = true; }
+                        if best_add & 32 != 0 { inside[r01 + xp] = true; }
+                        if best_add & 64 != 0 { inside[r11 + x] = true; }
+                        if best_add & 128 != 0 { inside[r11 + xp] = true; }
+                        mask |= best_add;
                         changed = true;
                     }
                 }
@@ -290,26 +300,25 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
 
     for z in 0..(nz - 1) {
         let pz0 = origin.z + (z as f64) * h;
+        let z0_off = z * plane_stride;
+        let z1_off = z0_off + plane_stride;
         for y in 0..(ny - 1) {
             let py0 = origin.y + (y as f64) * h;
+            let r00 = z0_off + y * nx;
+            let r10 = r00 + nx;
+            let r01 = z1_off + y * nx;
+            let r11 = r01 + nx;
+            let mut mask = ((inside[r00] as u8) << 1)
+                | ((inside[r10] as u8) << 3)
+                | ((inside[r01] as u8) << 5)
+                | ((inside[r11] as u8) << 7);
             for x in 0..(nx - 1) {
-                let mut mask = 0u8;
-                let c0 = inside[idx3(x, y, z)];
-                let c1 = inside[idx3(x + 1, y, z)];
-                let c2 = inside[idx3(x, y + 1, z)];
-                let c3 = inside[idx3(x + 1, y + 1, z)];
-                let c4 = inside[idx3(x, y, z + 1)];
-                let c5 = inside[idx3(x + 1, y, z + 1)];
-                let c6 = inside[idx3(x, y + 1, z + 1)];
-                let c7 = inside[idx3(x + 1, y + 1, z + 1)];
-                if c0 { mask |= 1; }
-                if c1 { mask |= 2; }
-                if c2 { mask |= 4; }
-                if c3 { mask |= 8; }
-                if c4 { mask |= 16; }
-                if c5 { mask |= 32; }
-                if c6 { mask |= 64; }
-                if c7 { mask |= 128; }
+                let xp = x + 1;
+                mask = ((mask >> 1) & 0x55)
+                    | ((inside[r00 + xp] as u8) << 1)
+                    | ((inside[r10 + xp] as u8) << 3)
+                    | ((inside[r01 + xp] as u8) << 5)
+                    | ((inside[r11 + xp] as u8) << 7);
                 if mask == 0 || mask == 255 {
                     continue;
                 }
@@ -386,6 +395,8 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
         }
     }
 
+    let remesh_tag = Tag::from("remesh");
+    out.faces.reserve(out.verts.len() + 16);
     for z in 1..(nz - 1) {
         for y in 1..(ny - 1) {
             for x in 1..(nx - 1) {
@@ -401,7 +412,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v01 as usize, v11 as usize, v10 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        out.add_face_with_tag(q, op_id, Some(&remesh_tag));
                     }
                 }
                 if y + 1 < ny && s0 != inside[idx3(x, y + 1, z)] {
@@ -415,7 +426,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v10 as usize, v11 as usize, v01 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        out.add_face_with_tag(q, op_id, Some(&remesh_tag));
                     }
                 }
                 if z + 1 < nz && s0 != inside[idx3(x, y, z + 1)] {
@@ -429,7 +440,7 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
                         } else {
                             smallvec![v00 as usize, v01 as usize, v11 as usize, v10 as usize]
                         };
-                        out.add_face(q, op_id, Some("remesh"));
+                        out.add_face_with_tag(q, op_id, Some(&remesh_tag));
                     }
                 }
             }
@@ -445,12 +456,12 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
     let taubin_mu: f64 = -0.3008;
     let taubin_passes: usize = 2;
     let nv = out.verts.len();
-    let mut nbrs: Vec<Vec<usize>> = vec![Vec::with_capacity(6); nv];
+    let mut nbrs: Vec<SmallVec<[usize; 6]>> = vec![SmallVec::new(); nv];
     for f in &out.faces {
         let k = f.verts.len();
         for i in 0..k {
             let a = f.verts[i];
-            let b = f.verts[(i + 1) % k];
+            let b = f.verts[if i + 1 < k { i + 1 } else { 0 }];
             if !nbrs[a].contains(&b) { nbrs[a].push(b); }
             if !nbrs[b].contains(&a) { nbrs[b].push(a); }
         }
@@ -871,4 +882,24 @@ pub fn bisect_mesh(
     cutter.ensure_outward_winding();
 
     boolean_op(mesh, &cutter, BoolOp::Difference, Some("bisect"), op_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_box, make_cylinder};
+
+    #[test]
+    fn remesh_voxel_smallvec_scanlines_and_sliding_mask_preserve_manifoldness() {
+        let plate = make_box(3.0, 2.0, 0.5, 1);
+        let hole = make_cylinder(0.45, 1.0, 24, 2);
+        let part = boolean_op(&plate, &hole, BoolOp::Difference, None, 3).expect("hole");
+        let r1 = remesh_voxel(&part, 0.14, 10).expect("remesh 1");
+        let r2 = remesh_voxel(&part, 0.14, 10).expect("remesh 2");
+        let inv = MeshInvariants::compute(&r1);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0);
+        assert!(inv.signed_volume > 0.0);
+        assert_eq!(r1.verts, r2.verts);
+        assert_eq!(r1.faces.len(), r2.faces.len());
+    }
 }

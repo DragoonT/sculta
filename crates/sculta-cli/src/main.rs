@@ -660,11 +660,16 @@ fn main() {
             };
             for out in out_paths.iter().chain(render_path.iter()) {
                 if let Some(format) = PreviewFormat::from_path(out) {
-                    let mesh = if export_scene { scene.merged_scene_mesh() } else { scene.merged_mesh(None) }
-                        .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
                     let res = if let Some(ref path) = camera_path {
+                        let mesh = if export_scene { scene.scene_mesh_view() } else { scene.mesh_view(None) }
+                            .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
                         camera::render(&mesh, path, format)
+                    } else if export_scene {
+                        scene.render_scene_preview(render_size, &render_view, Default::default(), format)
+                            .map_err(|e| e.to_string())
                     } else {
+                        let mesh = scene.mesh_view(None)
+                            .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
                         render_view_bytes(&mesh, render_size, &render_view, format)
                     }
                     .and_then(|bytes| std::fs::write(out, bytes).map_err(|e| format!("write {}: {e}", out.display())));

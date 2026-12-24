@@ -228,8 +228,28 @@ impl EdgeSelector {
         }
     }
 
+    #[inline]
+    fn needs_normals(&self) -> bool {
+        match self {
+            Self::All | Self::Horizontal | Self::Boundary => false,
+            Self::Vertical
+            | Self::TopRim
+            | Self::BottomRim
+            | Self::OuterRim
+            | Self::Sharp { .. }
+            | Self::Seam
+            | Self::OnFaces(_)
+            | Self::Between(_, _) => true,
+            Self::And(a, b) | Self::Or(a, b) => a.needs_normals() || b.needs_normals(),
+            Self::Not(a) => a.needs_normals(),
+        }
+    }
+
     pub fn select(&self, mesh: &PolyMesh) -> Vec<(usize, usize)> {
-        let adj = mesh.build_adjacency();
+        let nv = mesh.verts.len();
+        if nv == 0 || mesh.faces.is_empty() {
+            return Vec::new();
+        }
         let bb = mesh.aabb();
         let eps = 1e-3;
         let seam_op = if mesh.faces.len() >= 2 {
@@ -243,26 +263,116 @@ impl EdgeSelector {
         } else {
             None
         };
-        let mut out: Vec<(usize, usize)> = adj
-            .edge_faces
-            .keys()
-            .copied()
-            .filter(|&(u, v)| {
-                let faces = &adj.edge_faces[&(u, v)];
-                self.matches(mesh, u, v, faces, bb.min, bb.max, eps, seam_op)
-            })
-            .collect();
-        out.sort_unstable();
+        let face_normals: Vec<Vec3> = if self.needs_normals() {
+            (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect()
+        } else {
+            Vec::new()
+        };
+
+        // O(V + E) counting-bucket edge grouping in ascending `(u, v)` order (zero HashMaps).
+        let mut counts = vec![0u32; nv];
+        let mut total_he = 0usize;
+        for f in &mesh.faces {
+            let fv = &f.verts;
+            let n = fv.len();
+            for i in 0..n {
+                let a = fv[i];
+                let b = if i + 1 < n { fv[i + 1] } else { fv[0] };
+                if a != b {
+                    let u = a.min(b);
+                    counts[u] += 1;
+                    total_he += 1;
+                }
+            }
+        }
+        let mut fill = vec![0u32; nv];
+        let mut acc = 0u32;
+        for u in 0..nv {
+            fill[u] = acc;
+            acc += counts[u];
+        }
+        let mut grouped: Vec<(u32, u32)> = vec![(0, 0); total_he];
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let fv = &f.verts;
+            let n = fv.len();
+            let fi32 = fi as u32;
+            for i in 0..n {
+                let a = fv[i];
+                let b = if i + 1 < n { fv[i + 1] } else { fv[0] };
+                if a != b {
+                    let (u, v) = if a < b { (a, b) } else { (b, a) };
+                    let pos = fill[u] as usize;
+                    fill[u] = (pos + 1) as u32;
+                    grouped[pos] = (v as u32, fi32);
+                }
+            }
+        }
+
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut faces_buf: Vec<usize> = Vec::with_capacity(4);
+        let mut start = 0usize;
+        for (u, &end_u32) in fill.iter().enumerate() {
+            let end = end_u32 as usize;
+            let bucket = &mut grouped[start..end];
+            start = end;
+            if bucket.is_empty() {
+                continue;
+            }
+            if bucket.len() <= 16 {
+                // Insertion sort by `(v, fi)` for tiny vertex-star buckets.
+                for idx in 1..bucket.len() {
+                    let cur = bucket[idx];
+                    let mut j = idx;
+                    while j > 0 && bucket[j - 1] > cur {
+                        bucket[j] = bucket[j - 1];
+                        j -= 1;
+                    }
+                    bucket[j] = cur;
+                }
+            } else {
+                bucket.sort_unstable();
+            }
+            let mut i = 0;
+            let len = bucket.len();
+            while i < len {
+                let v = bucket[i].0 as usize;
+                faces_buf.clear();
+                faces_buf.push(bucket[i].1 as usize);
+                let mut j = i + 1;
+                while j < len && bucket[j].0 as usize == v {
+                    faces_buf.push(bucket[j].1 as usize);
+                    j += 1;
+                }
+                if self.matches(mesh, &face_normals, u, v, &faces_buf, bb.min, bb.max, eps, seam_op) {
+                    out.push((u, v));
+                }
+                i = j;
+            }
+        }
         out
+    }
+
+    #[inline(always)]
+    fn dihedral_ge_deg(face_normals: &[Vec3], f0: usize, f1: usize, min_deg: f64) -> bool {
+        let dot = face_normals[f0].dot(face_normals[f1]).clamp(-1.0, 1.0);
+        let cos_t = min_deg.to_radians().cos();
+        if dot > cos_t + 1e-12 {
+            return false;
+        }
+        if dot < cos_t - 1e-12 {
+            return true;
+        }
+        dot.acos().to_degrees() >= min_deg
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal edge-selector predicate receiving precomputed mesh bounds and latest op id"
+        reason = "internal edge-selector predicate receiving precomputed normals, bounds, and latest op id"
     )]
     fn matches(
         &self,
         mesh: &PolyMesh,
+        face_normals: &[Vec3],
         u: usize,
         v: usize,
         faces: &[usize],
@@ -274,43 +384,44 @@ impl EdgeSelector {
         let pu = mesh.verts[u];
         let pv = mesh.verts[v];
         let d = pv - pu;
-        let len = d.len();
-        if len < 1e-12 {
+        let len_sq = d.len_sq();
+        if len_sq < 1e-24 {
             return false;
         }
         match self {
             Self::All => true,
             Self::Vertical => {
+                let len = len_sq.sqrt();
                 if d.z.abs() <= 0.7 * len {
                     false
                 } else if faces.len() == 2 {
-                    mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 20.0
+                    Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 20.0)
                 } else {
                     true
                 }
             }
-            Self::Horizontal => d.z.abs() < 0.2 * len,
+            Self::Horizontal => d.z.abs() < 0.2 * len_sq.sqrt(),
             Self::TopRim => {
                 (pu.z - bmax.z).abs() < eps
                     && (pv.z - bmax.z).abs() < eps
                     && (faces.len() != 2
-                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+                        || Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0))
             }
             Self::BottomRim => {
                 (pu.z - bmin.z).abs() < eps
                     && (pv.z - bmin.z).abs() < eps
                     && (faces.len() != 2
-                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+                        || Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0))
             }
             Self::OuterRim => {
                 (((pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps)
                     || ((pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps))
                     && (faces.len() != 2
-                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+                        || Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0))
             }
             Self::Sharp { min_deg } => {
                 if faces.len() == 2 {
-                    mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= *min_deg
+                    Self::dihedral_ge_deg(face_normals, faces[0], faces[1], *min_deg)
                 } else {
                     false
                 }
@@ -323,7 +434,7 @@ impl EdgeSelector {
                     let f0_is_new = mesh.faces[faces[0]].op_id == mop;
                     let f1_is_new = mesh.faces[faces[1]].op_id == mop;
                     f0_is_new != f1_is_new
-                        && mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0
+                        && Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)
                 } else {
                     false
                 }
@@ -334,7 +445,7 @@ impl EdgeSelector {
                     .iter()
                     .any(|&fi| fs.matches(mesh, fi, bmin, bmax, 1e-4))
                     && (faces.len() != 2
-                        || mesh.dihedral_angle(faces[0], faces[1]).to_degrees() >= 2.0)
+                        || Self::dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0))
             }
             Self::Between(a, b) => {
                 if faces.len() == 2 {
@@ -343,20 +454,20 @@ impl EdgeSelector {
                         && b.matches(mesh, f1, bmin, bmax, 1e-4))
                         || (a.matches(mesh, f1, bmin, bmax, 1e-4)
                             && b.matches(mesh, f0, bmin, bmax, 1e-4));
-                    paired && mesh.dihedral_angle(f0, f1).to_degrees() >= 2.0
+                    paired && Self::dihedral_ge_deg(face_normals, f0, f1, 2.0)
                 } else {
                     false
                 }
             }
             Self::And(a, b) => {
-                a.matches(mesh, u, v, faces, bmin, bmax, eps, seam_op)
-                    && b.matches(mesh, u, v, faces, bmin, bmax, eps, seam_op)
+                a.matches(mesh, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
+                    && b.matches(mesh, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
             }
             Self::Or(a, b) => {
-                a.matches(mesh, u, v, faces, bmin, bmax, eps, seam_op)
-                    || b.matches(mesh, u, v, faces, bmin, bmax, eps, seam_op)
+                a.matches(mesh, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
+                    || b.matches(mesh, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
             }
-            Self::Not(a) => !a.matches(mesh, u, v, faces, bmin, bmax, eps, seam_op),
+            Self::Not(a) => !a.matches(mesh, face_normals, u, v, faces, bmin, bmax, eps, seam_op),
         }
     }
 }

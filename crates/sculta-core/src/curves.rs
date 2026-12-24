@@ -47,9 +47,9 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
     let p = degree.clamp(1, (n - 1).min(5));
     let segs = segs.clamp(4, 128);
 
-    // Clamped uniform knot vector of length n + p + 1
+    let mut out = Vec::with_capacity(segs + 1);
+    let mut knots = [0.0f64; 136];
     let m = n + p;
-    let mut knots = vec![0.0f64; m + 1];
     let internal = m - 2 * p;
     for (i, knot) in knots.iter_mut().enumerate().take(m + 1) {
         if i <= p {
@@ -61,40 +61,59 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
         }
     }
 
-    let mut out = Vec::with_capacity(segs + 1);
+    let mut basis = [0.0f64; 128];
+    let mut next = [0.0f64; 128];
     for s in 0..=segs {
         let u = if s == segs { 1.0 - 1e-12 } else { (s as f64) / (segs as f64) };
-        // Cox-de Boor basis evaluation
-        let mut basis = vec![0.0f64; n];
+        // Cox-de Boor basis evaluation using stack buffers (zero per-sample heap allocs)
+        // restricted to the active non-zero knot span `[lo..=span]`.
+        let mut span = None;
         for i in 0..n {
             if u >= knots[i] && u < knots[i + 1] {
                 basis[i] = 1.0;
+                span = Some(i);
+            } else {
+                basis[i] = 0.0;
             }
         }
-        for d in 1..=p {
-            let mut next = vec![0.0f64; n];
-            for i in 0..n {
-                let d1 = knots[i + d] - knots[i];
-                let t1 = if d1.abs() > 1e-12 { ((u - knots[i]) / d1) * basis[i] } else { 0.0 };
-                let t2 = if i + 1 < n {
-                    let d2 = knots[i + d + 1] - knots[i + 1];
-                    if d2.abs() > 1e-12 { ((knots[i + d + 1] - u) / d2) * basis[i + 1] } else { 0.0 }
-                } else {
-                    0.0
-                };
-                next[i] = t1 + t2;
+        if let Some(sp) = span {
+            let mut lo = sp;
+            for d in 1..=p {
+                let new_lo = sp.saturating_sub(d);
+                for i in new_lo..=sp {
+                    let d1 = knots[i + d] - knots[i];
+                    let t1 = if i >= lo && d1.abs() > 1e-12 {
+                        ((u - knots[i]) / d1) * basis[i]
+                    } else {
+                        0.0
+                    };
+                    let t2 = if i < sp && i + 1 < n {
+                        let d2 = knots[i + d + 1] - knots[i + 1];
+                        if d2.abs() > 1e-12 {
+                            ((knots[i + d + 1] - u) / d2) * basis[i + 1]
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    next[i] = t1 + t2;
+                }
+                basis[new_lo..=sp].copy_from_slice(&next[new_lo..=sp]);
+                lo = new_lo;
             }
-            basis = next;
+            let mut num = Vec3::ZERO;
+            let mut den = 0.0f64;
+            for i in lo..=sp {
+                let w = weights.and_then(|ws| ws.get(i).copied()).unwrap_or(1.0).max(1e-6);
+                let bw = basis[i] * w;
+                num += ctrl[i] * bw;
+                den += bw;
+            }
+            out.push(if den.abs() > 1e-12 { num / den } else { ctrl[n - 1] });
+        } else {
+            out.push(ctrl[n - 1]);
         }
-        let mut num = Vec3::ZERO;
-        let mut den = 0.0f64;
-        for i in 0..n {
-            let w = weights.and_then(|ws| ws.get(i).copied()).unwrap_or(1.0).max(1e-6);
-            let bw = basis[i] * w;
-            num += ctrl[i] * bw;
-            den += bw;
-        }
-        out.push(if den.abs() > 1e-12 { num / den } else { ctrl[n - 1] });
     }
     if let Some(last) = out.last_mut() {
         *last = ctrl[n - 1];
@@ -148,13 +167,26 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
             let a = poly[ip];
             let b = poly[ic];
             let c = poly[inx];
-            if cross2d(a, b, c) <= 1e-11 {
+            let cross = cross2d(a, b, c);
+            if cross <= 1e-11 {
                 continue;
             }
+            let min_x = a.0.min(b.0).min(c.0);
+            let max_x = a.0.max(b.0).max(c.0);
+            let min_y = a.1.min(b.1).min(c.1);
+            let max_y = a.1.max(b.1).max(c.1);
+            let eps_w = 2.0e-11 / cross + 1e-11;
+            let lo_x = min_x - eps_w * (max_x - min_x) - 1e-10;
+            let hi_x = max_x + eps_w * (max_x - min_x) + 1e-10;
+            let lo_y = min_y - eps_w * (max_y - min_y) - 1e-10;
+            let hi_y = max_y + eps_w * (max_y - min_y) + 1e-10;
             let mut has_inside = false;
             for &k in &rem {
                 if k == ip || k == ic || k == inx { continue; }
                 let pk = poly[k];
+                if pk.0 < lo_x || pk.0 > hi_x || pk.1 < lo_y || pk.1 > hi_y {
+                    continue;
+                }
                 // Ignore bridge duplicate coordinates
                 if (pk.0 - a.0).abs() < 1e-10 && (pk.1 - a.1).abs() < 1e-10 { continue; }
                 if (pk.0 - b.0).abs() < 1e-10 && (pk.1 - b.1).abs() < 1e-10 { continue; }
@@ -270,39 +302,92 @@ fn choose_hole_bridge(
     let sn = stitched.len();
     let hn = h_pts.len();
     let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-10 && (a.1 - b.1).abs() < 1e-10;
+    let (hp_prev, hp_next) = (h_pts[(h_start + hn - 1) % hn], h_pts[(h_start + 1) % hn]);
+
+    // Pre-sort candidates by exact `(score, oi)` ascending so the FIRST unblocked candidate
+    // is provably the exact global minimum (preserving tie-breaking by lowest `oi`).
+    let mut order: Vec<(f64, usize)> = Vec::with_capacity(sn);
+    for (oi, &op) in stitched.iter().enumerate() {
+        let dx = op.0 - hp.0;
+        let dy = op.1 - hp.1;
+        let penalty = if dx < -1e-9 { 10.0 } else { 1.0 };
+        order.push(((dx * dx + dy * dy) * penalty, oi));
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
     for strict in [true, false] {
-        let mut best: Option<(usize, f64)> = None;
-        for oi in 0..sn {
+        for &(_, oi) in &order {
             let op = stitched[oi];
-            let dx = op.0 - hp.0;
-            let dy = op.1 - hp.1;
-            let mut blocked = (0..sn).any(|ei| {
-                let en = (ei + 1) % sn;
-                ei != oi && en != oi && segs_properly_intersect(hp, op, stitched[ei], stitched[en])
-            }) || (0..hn).any(|ei| {
-                let en = (ei + 1) % hn;
-                ei != h_start && en != h_start && segs_properly_intersect(hp, op, h_pts[ei], h_pts[en])
-            });
-            if !blocked && strict {
-                // Enter each end through its material-side wedge: a vertex already used by an
-                // earlier bridge appears twice, and only one copy faces this hole.
+            if strict {
+                // O(1) local wedge test first before any O(N) edge intersection scans.
                 let (sp, sn_) = (stitched[(oi + sn - 1) % sn], stitched[(oi + 1) % sn]);
-                let (hp_prev, hp_next) = (h_pts[(h_start + hn - 1) % hn], h_pts[(h_start + 1) % hn]);
                 if !locally_inside_2d(sp, op, sn_, hp) || !locally_inside_2d(hp_prev, hp, hp_next, op) {
-                    blocked = true;
+                    continue;
                 }
             }
+            let b_min_x = hp.0.min(op.0) - 1e-9;
+            let b_max_x = hp.0.max(op.0) + 1e-9;
+            let b_min_y = hp.1.min(op.1) - 1e-9;
+            let b_max_y = hp.1.max(op.1) + 1e-9;
+            let mut blocked = (0..sn).any(|ei| {
+                let en = if ei + 1 < sn { ei + 1 } else { 0 };
+                if ei == oi || en == oi {
+                    return false;
+                }
+                let (e0, e1) = (stitched[ei], stitched[en]);
+                if e0.0.max(e1.0) < b_min_x
+                    || e0.0.min(e1.0) > b_max_x
+                    || e0.1.max(e1.1) < b_min_y
+                    || e0.1.min(e1.1) > b_max_y
+                {
+                    return false;
+                }
+                segs_properly_intersect(hp, op, e0, e1)
+            }) || (0..hn).any(|ei| {
+                let en = if ei + 1 < hn { ei + 1 } else { 0 };
+                if ei == h_start || en == h_start {
+                    return false;
+                }
+                let (e0, e1) = (h_pts[ei], h_pts[en]);
+                if e0.0.max(e1.0) < b_min_x
+                    || e0.0.min(e1.0) > b_max_x
+                    || e0.1.max(e1.1) < b_min_y
+                    || e0.1.min(e1.1) > b_max_y
+                {
+                    return false;
+                }
+                segs_properly_intersect(hp, op, e0, e1)
+            });
             if !blocked && strict {
+                // Check vertex-on-segment across stitched + h_pts + pending, and edge crossings on pending.
                 let loops = [stitched, h_pts].into_iter().chain(pending.iter().copied());
-                for lp in loops {
+                for (li, lp) in loops.enumerate() {
                     let n = lp.len();
+                    let check_cross = li >= 2;
                     for i in 0..n {
-                        let (e0, e1) = (lp[i], lp[(i + 1) % n]);
-                        if segs_properly_intersect(hp, op, e0, e1)
-                            || (!same(e0, hp) && !same(e0, op) && pt_on_open_seg_2d(e0, hp, op))
+                        let e0 = lp[i];
+                        if e0.0 >= b_min_x
+                            && e0.0 <= b_max_x
+                            && e0.1 >= b_min_y
+                            && e0.1 <= b_max_y
+                            && !same(e0, hp)
+                            && !same(e0, op)
+                            && pt_on_open_seg_2d(e0, hp, op)
                         {
                             blocked = true;
                             break;
+                        }
+                        if check_cross {
+                            let e1 = lp[if i + 1 < n { i + 1 } else { 0 }];
+                            if !(e0.0.max(e1.0) < b_min_x
+                                || e0.0.min(e1.0) > b_max_x
+                                || e0.1.max(e1.1) < b_min_y
+                                || e0.1.min(e1.1) > b_max_y)
+                                && segs_properly_intersect(hp, op, e0, e1)
+                            {
+                                blocked = true;
+                                break;
+                            }
                         }
                     }
                     if blocked {
@@ -315,15 +400,8 @@ fn choose_hole_bridge(
                 }
             }
             if !blocked {
-                let penalty = if dx < -1e-9 { 10.0 } else { 1.0 };
-                let score = (dx * dx + dy * dy) * penalty;
-                if best.is_none_or(|(_, b)| score < b) {
-                    best = Some((oi, score));
-                }
+                return oi;
             }
-        }
-        if let Some((oi, _)) = best {
-            return oi;
         }
     }
     0
@@ -590,4 +668,50 @@ pub fn make_sweep_advanced(
     }
     m.ensure_outward_winding();
     Ok(m)
+}
+
+#[cfg(test)]
+mod p25_curves_tests {
+    use super::*;
+    use crate::invariants::MeshInvariants;
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn sorted_hole_bridge_and_stack_nurbs_preserve_exact_geometry() {
+        let outer: Vec<(f64, f64)> = (0..32)
+            .map(|i| {
+                let a = TAU * (i as f64) / 32.0;
+                (6.0 * a.cos(), 6.0 * a.sin())
+            })
+            .collect();
+        let holes: Vec<Vec<(f64, f64)>> = (0..6)
+            .map(|h| {
+                let ha = TAU * (h as f64) / 6.0;
+                let (cx, cy) = (3.5 * ha.cos(), 3.5 * ha.sin());
+                (0..16)
+                    .map(|j| {
+                        let a = TAU * (j as f64) / 16.0;
+                        (cx + 0.6 * a.cos(), cy + 0.6 * a.sin())
+                    })
+                    .collect()
+            })
+            .collect();
+        let mesh = make_extrude_2d_with_holes(&outer, &holes, 0.0, 2.0, 1).expect("extrude");
+        let inv = MeshInvariants::compute(&mesh);
+        assert!(inv.watertight && inv.non_manifold_edges == 0 && inv.genus == 6);
+        let expected_vol = 2.0 * (poly_area_2d(&outer).abs() - holes.iter().map(|h| poly_area_2d(h).abs()).sum::<f64>());
+        assert!((inv.volume - expected_vol).abs() < 1e-6);
+
+        let ctrl: Vec<Vec3> = (0..12)
+            .map(|i| Vec3::new(i as f64, (i as f64 * 0.4).sin(), (i as f64 * 0.2).cos()))
+            .collect();
+        let weights = vec![1.0, 1.5, 0.8, 1.2, 1.0, 2.0, 1.0, 0.7, 1.3, 1.0, 1.1, 1.0];
+        for deg in 1..=5 {
+            let pts = eval_nurbs_3d(&ctrl, Some(&weights), deg, 32).expect("nurbs");
+            assert_eq!(pts.len(), 33);
+            assert!((pts[0] - ctrl[0]).len() < 1e-9);
+            assert_eq!(pts[32], ctrl[11]);
+            assert!(pts.iter().all(|p| p.is_finite()));
+        }
+    }
 }

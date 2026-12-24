@@ -7,9 +7,51 @@ use crate::mesh::PolyMesh;
 use smallvec::smallvec;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
+
+type SinCosTableSlot = OnceLock<Box<[(f64, f64)]>>;
+
+/// Bit-exact cached `(sin, cos)` table for `2π * i / segs` (`segs` in `3..=128`), eliminating
+/// repeated transcendental `sin_cos()` evaluations across cylinder, cone, and sphere builds.
+#[inline]
+fn unit_circle_sincos(segs: usize) -> &'static [(f64, f64)] {
+    static CACHE: [SinCosTableSlot; 129] = [const { OnceLock::new() }; 129];
+    CACHE[segs].get_or_init(|| {
+        let mut out = Vec::with_capacity(segs);
+        for i in 0..segs {
+            let a = 2.0 * PI * (i as f64) / (segs as f64);
+            out.push(a.sin_cos());
+        }
+        out.into_boxed_slice()
+    })
+}
+
+/// Bit-exact cached `(sin, cos)` table for sphere latitude rings `iv in 1..v_segs` (`v_segs` in `3..=48`).
+#[inline]
+fn sphere_lat_sincos(v_segs: usize) -> &'static [(f64, f64)] {
+    static CACHE: [SinCosTableSlot; 49] = [const { OnceLock::new() }; 49];
+    CACHE[v_segs].get_or_init(|| {
+        let mut out = Vec::with_capacity(v_segs.saturating_sub(1));
+        for iv in 1..v_segs {
+            let phi = -PI * 0.5 + PI * (iv as f64) / (v_segs as f64);
+            out.push(phi.sin_cos());
+        }
+        out.into_boxed_slice()
+    })
+}
 
 /// Axis-aligned box centered at the origin with dimensions (sx, sy, sz).
 pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    let mut m = make_box_raw(sx, sy, sz, op_id);
+    if !m.faces.is_empty() {
+        m.add_certificates(true, true);
+    }
+    m
+}
+
+/// Unstamped `make_box` for pipelines that immediately transform the box before committing to `Scene`.
+#[doc(hidden)]
+pub fn make_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
     if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
         return PolyMesh::new();
     }
@@ -17,6 +59,9 @@ pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
     let hy = sy * 0.5;
     let hz = sz * 0.5;
     let mut m = PolyMesh::new();
+    m.verts.reserve(8);
+    m.surfaces.reserve(6);
+    m.faces.reserve(6);
     let v = [
         m.add_vert(Vec3::new(-hx, -hy, -hz)), // 0
         m.add_vert(Vec3::new(hx, -hy, -hz)),  // 1
@@ -33,18 +78,12 @@ pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
     let s_back = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, hy, 0.0), Vec3::Y));
     let s_left = m.add_surface(AnalyticSurface::plane(Vec3::new(-hx, 0.0, 0.0), -Vec3::X));
     let s_right = m.add_surface(AnalyticSurface::plane(Vec3::new(hx, 0.0, 0.0), Vec3::X));
-    let f_top = m.add_face(smallvec![v[4], v[5], v[6], v[7]], op_id, Some("top"));
-    let f_bot = m.add_face(smallvec![v[0], v[3], v[2], v[1]], op_id, Some("bottom"));
-    let f_front = m.add_face(smallvec![v[0], v[1], v[5], v[4]], op_id, Some("front"));
-    let f_back = m.add_face(smallvec![v[2], v[3], v[7], v[6]], op_id, Some("back"));
-    let f_left = m.add_face(smallvec![v[3], v[0], v[4], v[7]], op_id, Some("left"));
-    let f_right = m.add_face(smallvec![v[1], v[2], v[6], v[5]], op_id, Some("right"));
-    m.faces[f_top].surface = Some(SurfaceRef::new(s_top, true));
-    m.faces[f_bot].surface = Some(SurfaceRef::new(s_bot, true));
-    m.faces[f_front].surface = Some(SurfaceRef::new(s_front, true));
-    m.faces[f_back].surface = Some(SurfaceRef::new(s_back, true));
-    m.faces[f_left].surface = Some(SurfaceRef::new(s_left, true));
-    m.faces[f_right].surface = Some(SurfaceRef::new(s_right, true));
+    m.push_face_fast(smallvec![v[4], v[5], v[6], v[7]], op_id, crate::mesh::Tag::STATIC_TOP, Some(SurfaceRef::new(s_top, true)));
+    m.push_face_fast(smallvec![v[0], v[3], v[2], v[1]], op_id, crate::mesh::Tag::STATIC_BOTTOM, Some(SurfaceRef::new(s_bot, true)));
+    m.push_face_fast(smallvec![v[0], v[1], v[5], v[4]], op_id, crate::mesh::Tag::STATIC_FRONT, Some(SurfaceRef::new(s_front, true)));
+    m.push_face_fast(smallvec![v[2], v[3], v[7], v[6]], op_id, crate::mesh::Tag::STATIC_BACK, Some(SurfaceRef::new(s_back, true)));
+    m.push_face_fast(smallvec![v[3], v[0], v[4], v[7]], op_id, crate::mesh::Tag::STATIC_LEFT, Some(SurfaceRef::new(s_left, true)));
+    m.push_face_fast(smallvec![v[1], v[2], v[6], v[5]], op_id, crate::mesh::Tag::STATIC_RIGHT, Some(SurfaceRef::new(s_right, true)));
     m
 }
 
@@ -54,8 +93,25 @@ pub fn make_cylinder(radius: f64, height: f64, segs: usize, op_id: u32) -> PolyM
     make_cone(radius, radius, height, segs, op_id)
 }
 
+/// Unstamped `make_cylinder` for pipelines that immediately transform the mesh before committing to `Scene`.
+#[doc(hidden)]
+pub fn make_cylinder_raw(radius: f64, height: f64, segs: usize, op_id: u32) -> PolyMesh {
+    make_cone_impl(radius, radius, height, segs, op_id, false)
+}
+
 /// Cone or frustum aligned with Z, centered at origin (z in [-h/2, +h/2]).
 pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -> PolyMesh {
+    make_cone_impl(r_bot, r_top, height, segs, op_id, true)
+}
+
+fn make_cone_impl(
+    r_bot: f64,
+    r_top: f64,
+    height: f64,
+    segs: usize,
+    op_id: u32,
+    stamp_certs: bool,
+) -> PolyMesh {
     let segs = segs.clamp(3, 128);
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
@@ -81,13 +137,14 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
     };
 
     if r_top <= 1e-9 {
+        m.verts.reserve(segs + 1);
+        m.faces.reserve(segs + 1);
         let apex = m.add_vert(Vec3::new(0.0, 0.0, hz));
-        let mut bot_ring = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let a = 2.0 * PI * (i as f64) / (segs as f64);
-            bot_ring.push(m.add_vert(Vec3::new(r_bot * a.cos(), r_bot * a.sin(), -hz)));
+        for &(s, c) in unit_circle_sincos(segs) {
+            m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz));
         }
         let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+            m.surfaces.reserve(2);
             let semi = (r_bot / height).atan();
             Some(SurfaceRef::new(
                 m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, hz), -Vec3::Z, 0.0, semi)),
@@ -96,33 +153,35 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         } else {
             None
         };
+        let side_tag = crate::mesh::Tag::from("side");
         for i in 0..segs {
-            let j = (i + 1) % segs;
-            let fi = m.add_face(smallvec![bot_ring[i], bot_ring[j], apex], op_id, Some("side"));
+            let j = if i + 1 < segs { i + 1 } else { 0 };
+            let fi = m.add_face_with_tag(smallvec![1 + i, 1 + j, apex], op_id, Some(&side_tag));
             if let Some(sr) = side_surf {
                 m.faces[fi].surface = Some(sr);
             } else {
                 tag_planar_face(&mut m, fi);
             }
         }
-        let bot_rev: smallvec::SmallVec<[usize; 4]> = bot_ring.iter().rev().copied().collect();
+        let bot_rev: smallvec::SmallVec<[usize; 4]> = (0..segs).rev().map(|i| 1 + i).collect();
         let fb = m.add_face(bot_rev, op_id, Some("bottom"));
         let sb = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
         m.faces[fb].surface = Some(SurfaceRef::new(sb, true));
-        if m.faces.len() >= 64 {
+        if stamp_certs {
             m.add_certificates(true, true);
         }
         return m;
     }
 
     if r_bot <= 1e-9 {
+        m.verts.reserve(segs + 1);
+        m.faces.reserve(segs + 1);
         let apex = m.add_vert(Vec3::new(0.0, 0.0, -hz));
-        let mut top_ring = Vec::with_capacity(segs);
-        for i in 0..segs {
-            let a = 2.0 * PI * (i as f64) / (segs as f64);
-            top_ring.push(m.add_vert(Vec3::new(r_top * a.cos(), r_top * a.sin(), hz)));
+        for &(s, c) in unit_circle_sincos(segs) {
+            m.add_vert(Vec3::new(r_top * c, r_top * s, hz));
         }
         let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+            m.surfaces.reserve(2);
             let semi = (r_top / height).atan();
             Some(SurfaceRef::new(
                 m.add_surface(AnalyticSurface::cone(Vec3::new(0.0, 0.0, -hz), Vec3::Z, 0.0, semi)),
@@ -131,34 +190,34 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         } else {
             None
         };
+        let side_tag = crate::mesh::Tag::from("side");
         for i in 0..segs {
-            let j = (i + 1) % segs;
-            let fi = m.add_face(smallvec![apex, top_ring[j], top_ring[i]], op_id, Some("side"));
+            let j = if i + 1 < segs { i + 1 } else { 0 };
+            let fi = m.add_face_with_tag(smallvec![apex, 1 + j, 1 + i], op_id, Some(&side_tag));
             if let Some(sr) = side_surf {
                 m.faces[fi].surface = Some(sr);
             } else {
                 tag_planar_face(&mut m, fi);
             }
         }
-        let top_f: smallvec::SmallVec<[usize; 4]> = top_ring.iter().copied().collect();
+        let top_f: smallvec::SmallVec<[usize; 4]> = (0..segs).map(|i| 1 + i).collect();
         let ft = m.add_face(top_f, op_id, Some("top"));
         let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
         m.faces[ft].surface = Some(SurfaceRef::new(st, true));
-        if m.faces.len() >= 64 {
+        if stamp_certs {
             m.add_certificates(true, true);
         }
         return m;
     }
 
-    let mut bot_ring = Vec::with_capacity(segs);
-    let mut top_ring = Vec::with_capacity(segs);
-    for i in 0..segs {
-        let a = 2.0 * PI * (i as f64) / (segs as f64);
-        let (s, c) = a.sin_cos();
-        bot_ring.push(m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz)));
-        top_ring.push(m.add_vert(Vec3::new(r_top * c, r_top * s, hz)));
+    m.verts.reserve(segs * 2);
+    m.faces.reserve(segs + 2);
+    for &(s, c) in unit_circle_sincos(segs) {
+        m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz));
+        m.add_vert(Vec3::new(r_top * c, r_top * s, hz));
     }
     let side_surf = if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        m.surfaces.reserve(3);
         if (r_top - r_bot).abs() <= 1e-12 {
             Some(SurfaceRef::new(
                 m.add_surface(AnalyticSurface::cylinder(Vec3::ZERO, Vec3::Z, r_bot)),
@@ -181,27 +240,26 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         None
     };
     for i in 0..segs {
-        let j = (i + 1) % segs;
-        let fi = m.add_face(
-            smallvec![bot_ring[i], bot_ring[j], top_ring[j], top_ring[i]],
+        let j = if i + 1 < segs { i + 1 } else { 0 };
+        let bi = 2 * i;
+        let bj = 2 * j;
+        let fi = m.push_face_fast(
+            smallvec![bi, bj, bj + 1, bi + 1],
             op_id,
-            Some("side"),
+            crate::mesh::Tag::STATIC_SIDE,
+            side_surf,
         );
-        if let Some(sr) = side_surf {
-            m.faces[fi].surface = Some(sr);
-        } else {
+        if side_surf.is_none() {
             tag_planar_face(&mut m, fi);
         }
     }
-    let bot_rev: smallvec::SmallVec<[usize; 4]> = bot_ring.iter().rev().copied().collect();
-    let fb = m.add_face(bot_rev, op_id, Some("bottom"));
+    let bot_rev: smallvec::SmallVec<[usize; 4]> = (0..segs).rev().map(|i| 2 * i).collect();
     let sb = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, -hz), -Vec3::Z));
-    m.faces[fb].surface = Some(SurfaceRef::new(sb, true));
-    let top_f: smallvec::SmallVec<[usize; 4]> = top_ring.iter().copied().collect();
-    let ft = m.add_face(top_f, op_id, Some("top"));
+    m.push_face_fast(bot_rev, op_id, crate::mesh::Tag::STATIC_BOTTOM, Some(SurfaceRef::new(sb, true)));
+    let top_f: smallvec::SmallVec<[usize; 4]> = (0..segs).map(|i| 2 * i + 1).collect();
     let st = m.add_surface(AnalyticSurface::plane(Vec3::new(0.0, 0.0, hz), Vec3::Z));
-    m.faces[ft].surface = Some(SurfaceRef::new(st, true));
-    if m.faces.len() >= 64 {
+    m.push_face_fast(top_f, op_id, crate::mesh::Tag::STATIC_TOP, Some(SurfaceRef::new(st, true)));
+    if stamp_certs {
         m.add_certificates(true, true);
     }
     m
@@ -215,48 +273,60 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     let u_segs = u_segs.clamp(4, 96);
     let v_segs = v_segs.clamp(3, 48);
     let mut m = PolyMesh::new();
+    let n_rings = v_segs - 1;
+    m.verts.reserve(2 + n_rings * u_segs);
+    m.faces.reserve(v_segs * u_segs);
     let south = m.add_vert(Vec3::new(0.0, 0.0, -radius));
     let north = m.add_vert(Vec3::new(0.0, 0.0, radius));
-    let mut rings = Vec::with_capacity(v_segs - 1);
-    for iv in 1..v_segs {
-        let phi = -PI * 0.5 + PI * (iv as f64) / (v_segs as f64);
-        let (sp, cp) = phi.sin_cos();
-        let mut ring = Vec::with_capacity(u_segs);
-        for iu in 0..u_segs {
-            let th = 2.0 * PI * (iu as f64) / (u_segs as f64);
-            let (st, ct) = th.sin_cos();
-            ring.push(m.add_vert(Vec3::new(radius * cp * ct, radius * cp * st, radius * sp)));
+    let u_sincos = unit_circle_sincos(u_segs);
+    for &(sp, cp) in sphere_lat_sincos(v_segs) {
+        let r_cp = radius * cp;
+        let rz = radius * sp;
+        for &(st, ct) in u_sincos {
+            m.add_vert(Vec3::new(r_cp * ct, r_cp * st, rz));
         }
-        rings.push(ring);
     }
-    // South cap
+    let surf_ref = if u_segs >= MIN_ANALYTIC_CURVED_SEGS && v_segs >= 8 {
+        m.surfaces.reserve(1);
+        let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
+        Some(SurfaceRef::new(sid, true))
+    } else {
+        None
+    };
+    // South cap (ring 0 starts at vertex index 2)
     for iu in 0..u_segs {
-        let j = (iu + 1) % u_segs;
-        m.add_face(smallvec![south, rings[0][j], rings[0][iu]], op_id, Some("surface"));
+        let j = if iu + 1 < u_segs { iu + 1 } else { 0 };
+        m.push_face_fast(
+            smallvec![south, 2 + j, 2 + iu],
+            op_id,
+            crate::mesh::Tag::STATIC_SURFACE,
+            surf_ref,
+        );
     }
     // Middle quads
-    for ir in 0..(rings.len() - 1) {
+    for ir in 0..(n_rings - 1) {
+        let r0 = 2 + ir * u_segs;
+        let r1 = r0 + u_segs;
         for iu in 0..u_segs {
-            let j = (iu + 1) % u_segs;
-            m.add_face(
-                smallvec![rings[ir][iu], rings[ir][j], rings[ir + 1][j], rings[ir + 1][iu]],
+            let j = if iu + 1 < u_segs { iu + 1 } else { 0 };
+            m.push_face_fast(
+                smallvec![r0 + iu, r0 + j, r1 + j, r1 + iu],
                 op_id,
-                Some("surface"),
+                crate::mesh::Tag::STATIC_SURFACE,
+                surf_ref,
             );
         }
     }
     // North cap
-    let last = rings.len() - 1;
+    let last_base = 2 + (n_rings - 1) * u_segs;
     for iu in 0..u_segs {
-        let j = (iu + 1) % u_segs;
-        m.add_face(smallvec![north, rings[last][iu], rings[last][j]], op_id, Some("surface"));
-    }
-    if u_segs >= MIN_ANALYTIC_CURVED_SEGS && v_segs >= 8 {
-        let sid = m.add_surface(AnalyticSurface::sphere(Vec3::ZERO, radius));
-        let sr = SurfaceRef::new(sid, true);
-        for f in &mut m.faces {
-            f.surface = Some(sr);
-        }
+        let j = if iu + 1 < u_segs { iu + 1 } else { 0 };
+        m.push_face_fast(
+            smallvec![north, last_base + iu, last_base + j],
+            op_id,
+            crate::mesh::Tag::STATIC_SURFACE,
+            surf_ref,
+        );
     }
     if m.faces.len() >= 64 {
         m.add_certificates(true, true);
@@ -843,9 +913,10 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
         bot.push(m.add_vert(Vec3::new(x, y, z0)));
         top.push(m.add_vert(Vec3::new(x, y, z1)));
     }
+    let side_tag = crate::mesh::Tag::from("side");
     for i in 0..n {
         let j = (i + 1) % n;
-        m.add_face(smallvec![bot[i], bot[j], top[j], top[i]], op_id, Some("side"));
+        m.add_face_with_tag(smallvec![bot[i], bot[j], top[j], top[i]], op_id, Some(&side_tag));
     }
     let bot_rev: smallvec::SmallVec<[usize; 4]> = bot.iter().rev().copied().collect();
     m.add_face(bot_rev, op_id, Some("bottom"));
@@ -1547,17 +1618,22 @@ pub fn make_sweep(
 
     let n = path.len();
     let mut m = PolyMesh::new();
-    let rings = add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|_| prof.clone())?;
-
     let seg_count = if closed { n } else { n - 1 };
+    m.verts.reserve(n * np);
+    m.faces.reserve(seg_count * np + if closed { 0 } else { 2 });
+    let rings = add_sweep_rings_fixed(&mut m, path, closed, Vec3::Z, "sweep", &prof)?;
+
+    let sweep_tag = crate::mesh::Tag::from("sweep");
     for i in 0..seg_count {
-        let ni = (i + 1) % n;
+        let ni = if i + 1 < n { i + 1 } else { 0 };
+        let r_i = &rings[i];
+        let r_ni = &rings[ni];
         for j in 0..np {
-            let nj = (j + 1) % np;
-            m.add_face(
-                smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]],
+            let nj = if j + 1 < np { j + 1 } else { 0 };
+            m.add_face_with_tag(
+                smallvec![r_i[j], r_ni[j], r_ni[nj], r_i[nj]],
                 op_id,
-                Some("sweep"),
+                Some(&sweep_tag),
             );
         }
     }
@@ -1874,6 +1950,116 @@ const MIN_MITER_COS: f64 = 1e-6;
 ///
 /// Errors name what cannot be built instead of returning a folded solid: a duplicate point, a turn
 /// that doubles back (it has no miter plane), and a segment too short for the miters at its ends.
+/// Fast variant of [`add_sweep_rings`] when every station uses the same 2D cross-section slice
+/// (avoids cloning `section` per station and stores rings flat in a single allocation).
+fn add_sweep_rings_fixed(
+    m: &mut PolyMesh,
+    path: &[Vec3],
+    closed: bool,
+    up: Vec3,
+    what: &str,
+    section: &[(f64, f64)],
+) -> Result<Vec<Vec<usize>>, String> {
+    let n = path.len();
+    let np = section.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut dirs = Vec::with_capacity(seg_count);
+    for k in 0..seg_count {
+        let next = if k + 1 < n { k + 1 } else { 0 };
+        let d = (path[next] - path[k]).normalized();
+        if d.len_sq() < 1e-12 {
+            return Err(format!("{what} path contains duplicate adjacent points"));
+        }
+        dirs.push(d);
+    }
+    let turn = |normal: Vec3, from: Vec3, to: Vec3| {
+        let axis = from.cross(to);
+        let sin_a = axis.len();
+        let angle = sin_a.atan2(from.dot(to).clamp(-1.0, 1.0));
+        (sin_a > 1e-9).then(|| rodrigues(normal, axis / sin_a, angle).normalized())
+    };
+    let seed = if closed { (path[1] - path[n - 1]).normalized() } else { dirs[0] };
+    let seed = if seed.len_sq() < 1e-12 { dirs[0] } else { seed };
+    let mut normal = if seed.dot(up).abs() < 0.9 {
+        seed.cross(up).normalized()
+    } else {
+        seed.cross(Vec3::X).normalized()
+    };
+    normal = turn(normal, seed, dirs[0]).unwrap_or(normal);
+    let mut binormal = dirs[0].cross(normal).normalized();
+    let mut frames = Vec::with_capacity(seg_count);
+    frames.push((normal, binormal));
+    for k in 1..seg_count {
+        if let Some(turned) = turn(normal, dirs[k - 1], dirs[k]) {
+            normal = turned;
+            binormal = dirs[k].cross(normal).normalized();
+        }
+        frames.push((normal, binormal));
+    }
+
+    let mut ring_pts: Vec<Vec3> = Vec::with_capacity(n * np);
+    for (i, &origin) in path.iter().enumerate() {
+        let k = if closed || i + 1 < n { i } else { i - 1 };
+        let incoming = if closed {
+            Some(dirs[if i == 0 { n - 1 } else { i - 1 }])
+        } else if i > 0 && i + 1 < n {
+            Some(dirs[i - 1])
+        } else {
+            None
+        };
+        let mut miter = None;
+        if let Some(d_in) = incoming {
+            let bisector = d_in + dirs[k];
+            if 0.5 * bisector.len() < MIN_MITER_COS {
+                return Err(format!(
+                    "{what}: path turns back on itself at ({}, {}, {}): a 180-degree turn has no miter joint (widen the U-turn with an extra point)",
+                    origin.x, origin.y, origin.z
+                ));
+            }
+            if d_in.cross(dirs[k]).len() > 1e-9 {
+                miter = Some(bisector.normalized());
+            }
+        }
+        let (normal, binormal, dir) = (frames[k].0, frames[k].1, dirs[k]);
+        match miter {
+            None => {
+                for &(x, y) in section {
+                    ring_pts.push(origin + normal * x + binormal * y);
+                }
+            }
+            Some(plane) => {
+                let dp = dir.dot(plane);
+                for &(x, y) in section {
+                    let o = normal * x + binormal * y;
+                    ring_pts.push(origin + o - dir * (o.dot(plane) / dp));
+                }
+            }
+        }
+    }
+
+    for k in 0..seg_count {
+        let next = if k + 1 < n { k + 1 } else { 0 };
+        let (a, b) = (path[k], path[next]);
+        let min_run = 1e-9 * (b - a).len();
+        let rk = &ring_pts[k * np..(k + 1) * np];
+        let rn = &ring_pts[next * np..(next + 1) * np];
+        if rk.iter().zip(rn).any(|(p, q)| (*q - *p).dot(dirs[k]) <= min_run) {
+            return Err(format!(
+                "{what}: the segment from ({}, {}, {}) to ({}, {}, {}) is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)",
+                a.x, a.y, a.z, b.x, b.y, b.z
+            ));
+        }
+    }
+    let base = m.verts.len();
+    m.verts.extend_from_slice(&ring_pts);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = base + i * np;
+        out.push((s..s + np).collect());
+    }
+    Ok(out)
+}
+
 pub(crate) fn add_sweep_rings(
     m: &mut PolyMesh,
     path: &[Vec3],
@@ -1974,4 +2160,34 @@ pub(crate) fn add_sweep_rings(
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
+}
+
+#[cfg(test)]
+mod trig_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_trig_tables_are_bit_identical_to_direct_sin_cos() {
+        for segs in [3usize, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128] {
+            let tbl = unit_circle_sincos(segs);
+            assert_eq!(tbl.len(), segs);
+            for (i, &(s, c)) in tbl.iter().enumerate() {
+                let a = 2.0 * PI * (i as f64) / (segs as f64);
+                let (es, ec) = a.sin_cos();
+                assert_eq!(s.to_bits(), es.to_bits(), "circle sin mismatch segs={segs} i={i}");
+                assert_eq!(c.to_bits(), ec.to_bits(), "circle cos mismatch segs={segs} i={i}");
+            }
+        }
+        for v_segs in [3usize, 8, 16, 24, 32, 48] {
+            let tbl = sphere_lat_sincos(v_segs);
+            assert_eq!(tbl.len(), v_segs - 1);
+            for (k, &(sp, cp)) in tbl.iter().enumerate() {
+                let iv = k + 1;
+                let phi = -PI * 0.5 + PI * (iv as f64) / (v_segs as f64);
+                let (esp, ecp) = phi.sin_cos();
+                assert_eq!(sp.to_bits(), esp.to_bits(), "lat sin mismatch v_segs={v_segs} iv={iv}");
+                assert_eq!(cp.to_bits(), ecp.to_bits(), "lat cos mismatch v_segs={v_segs} iv={iv}");
+            }
+        }
+    }
 }
