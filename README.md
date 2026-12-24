@@ -1,6 +1,6 @@
 # Sculta
 
-**A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM, and MCP server.**
+**A compact pure-Rust headless 3D polyhedral modeling engine built for AI agents — native CLI, ~2.96 MB WASM, and 4-tool MCP server.**
 
 <p align="center">
   <img src="assets/readme_hero.png" alt="Sculta — Pure-Rust Rewrite of Headless Blender for AI Agents" width="100%" />
@@ -13,18 +13,18 @@ Sculta replaces headless Blender's 3D mesh modeling, boolean, and studio-preview
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **15.3 ms** 8-model suite (`3.9 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
 | **Pass Rate (12 models / 9 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
-| **Binary / Install Footprint** | 953 MB | **~1.7–1.8 MB** native (**~0.8–0.99 MB** WASM) | **~530× smaller** |
+| **Binary / Install Footprint** | 953 MB | **~5.7–7.2 MB** native (**2.96 MB** `wasm-opt -Oz` WASM) | **~130×–320× smaller** |
 | **Peak Memory RSS** | 223 MB | **~6–14 MB** (`6.1 MB` macOS / `13.5 MB` Linux) | **~16×–36× less RAM** |
-| **MCP Tool Schema Budget** | — | **900 `o200k` tokens** (4 tools, Native = WASM) | Fused 1-turn `eval+out[]` |
+| **MCP Tool Schema Budget** | — | **4 tools / 3,842 B** (~1,265 `o200k` tokens, Native = WASM) | Fused 1-turn `eval+out[]` |
 
 ---
 
 ## Features
 
-- **Declarative `Sculta-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`)—zero fragile integer vertex indices.
-- **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, **2D parametric sketch primitives & planar-arrangement 2D booleans** (`rect2d`, `circle2d`, `ellipse2d`, `slot2d`, `regpoly2d`, `fillet2d`, `chamfer2d`, `offset2d`, `union2d`, `cut2d`, `intersect2d` → `extrude2d`), **C¹ smooth SDF boolean blending** (`smooth_add`, `smooth_cut`, `smooth_intersect` — "fillet any boolean" with guaranteed `WT=ok NM=0 B=0` and material preservation), **topology-preserving mesh healing** (`| repair()` & `sculta convert --repair` welding, T-junction splitting, non-manifold pruning, winding fix & hole capping without destroying sharp CAD edges), Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
+- **Declarative `Sculta-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`), comparisons, conditionals, comprehension filters, `deform` shear, transform hints, and compiled macro/expression fast paths—zero fragile integer vertex indices.
+- **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH4-accelerated localized booleans with reusable split buffers, compact triangle welding, certified operand invariants, and automatic batch chunking & fallback for multi-hole patterns, **2D parametric sketch primitives & planar-arrangement 2D booleans** (`rect2d`, `circle2d`, `ellipse2d`, `slot2d`, `regpoly2d`, `fillet2d`, `chamfer2d`, `offset2d`, `union2d`, `cut2d`, `intersect2d` → `extrude2d`), **C¹ smooth SDF boolean blending** (`smooth_add`, `smooth_cut`, `smooth_intersect` — "fillet any boolean" with guaranteed `WT=ok NM=0 B=0` and material preservation), **topology-preserving mesh healing** (`| repair()` & `sculta convert --repair` welding, T-junction splitting, non-manifold pruning, winding fix & hole capping without destroying sharp CAD edges), Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Declarative `assert` Spatial & Kinematic Contracts, Feature Queries & Deterministic Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), inline **`assert <expr> [, "msg"]`** contracts (`== != < <= > >=`, auto-rolling back with exact delta diagnostics and CLI exit code `3`), BVH-accelerated 3D `clearance(a, b)`, stateless articulation sweeps (**`swing_clear`**, **`slide_clear`**), **`grounded(part, z=0)`**, **`connected([part])`**, 2D `section(part, z)` / `section_loops` / `section_area`, `volume` / `size_x/y/z`, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `sculta inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `sculta lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
-- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), **diagnostic render modes** (`--mode shaded|section|wire|scale` — mid-plane hatched cutaway, matte clay wireframe overlay, and orthographic ruler ticks + scale bar), plus dimensioned 1200×900 vector SVG technical blueprints (`sculta draw`).
+- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with incremental scene/preview invalidation, cached per-part normals/topology/draw commands, fast 64-bit integer triangle rasterization (with exact 128-bit fallback), span-level shading & early depth rejection, branchless SSAO-lite + depth silhouettes, fast fixed-Huffman pure-Rust PNG compression (`1024px` quad preview in ~4.9 ms on Apple Silicon), optional native `fastlibjpeg` previews (`--features jpeg`), **diagnostic render modes** (`--mode shaded|section|wire|scale` — mid-plane hatched cutaway, matte clay wireframe overlay, and orthographic ruler ticks + scale bar), plus dimensioned 1200×900 vector SVG & PDF technical blueprints (`sculta draw`).
 - **Universal 3D & 2D↔3D Format Converter, Import & Export:** Pure-Rust, zero-new-dependency import and conversion across **20 formats**: `.glb`, `.gltf` (embedded data URIs & external `.bin`), `.obj` (multi-part `o`/`g`), `.stl` (binary & ASCII), `.3mf` (OPC ZIP with Store & DEFLATE, `model/@unit`, components, transforms & materials), `.ply` (ASCII, binary LE/BE & colors), `.off` (`OFF`/`COFF`/`NOFF`/`4OFF`), `.usda` (OpenUSD ASCII with Xform hierarchy & `metersPerUnit`), `.usdz` (Apple AR / Quick Look 64-byte-aligned uncompressed ZIP), `.dae` (Collada 1.4/1.5), `.amf` (plain XML & ZIP), `.x3d`, `.wrl` (VRML 2.0/97), `.fbx` (pure-Rust Binary v7100–v7700+ & ASCII importer; optional Blender bridge for `.fbx` export & `.blend` import), `.vox` (MagicaVoxel v150 import & voxelizer export via `--voxel-res`), `.dxf` & `.svg` (2D profile → watertight 3D extrusion with hole nesting via `--extrude`, 3D → 2D cross-section cut paths via `--section`, plus 3D `.dxf` `3DFACE` and orthographic `.svg` blueprints), `.sculta` scripts as converter inputs, `.step`/`.stp` (analytic B-Rep AP214 export in core + STEP import/convert via `sculta-cad convert`), `.png` studio previews, and `.blend` via local Blender bridge (see the [format matrix](docs/reference/language-and-formats.md#export-and-import-formats)). Includes automatic unit scaling (`--from-unit`/`--to-unit`), Y-up ↔ Z-up axis conversion (`--from-up`/`--to-up`), `--ascii` STL/PLY output, pivot/smoothing defaults, multi-part preservation (`--merge` to combine), and topology-preserving QEM decimation (`| decimate(0.5)`). Declare your model unit with `units("mm")` (or `sculta eval --unit mm`; default metres) and unit-bearing formats carry it automatically (see [what survives a `.glb` round trip](docs/reference/language-and-formats.md#what-survives-a-glb-import--export-round-trip)).
 - **Optional Headless Server (`sculta-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p sculta-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `sculta` CLI, `sculta-mcp`, or `sculta` npm/WASM bundle.
 
@@ -44,7 +44,7 @@ section(flange, 0.0)
 EOF
 ```
 
-### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
+### Option 2 — Build Native Rust Binary
 
 Requires Rust 1.82+ (for `mise` users, run `mise trust && mise install` first):
 
@@ -106,7 +106,7 @@ Available engines include [Clipen](https://github.com/wrong-nebula/clipen) for 2
 
 ### MCP Server Setup (`sculta-mcp` / `npx -p sculta-3d sculta-mcp`)
 
-Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
+Add Sculta's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **3,842 B / ~1,265 `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
 
 ```json
 {
@@ -234,7 +234,7 @@ Or download the archive yourself from [Releases](https://github.com/wrong-nebula
 
 ## Where Sculta Runs (Edge, Cloud, Agent VMs & Air-Gapped Sandboxes)
 
-Because `wasm/sculta.wasm` is a **~0.8 MB zero-import WebAssembly module** (zero WASI, zero top-level `node:*` imports) and the static Linux builds are **~1.3 MB LTO `musl` binaries** (no GPU, ~6–14 MB RAM), Sculta runs almost anywhere:
+Because `wasm/sculta.wasm` is a **2.96 MB zero-import WebAssembly module** (after `wasm-opt -Oz`; zero WASI, zero top-level `node:*` imports) and the static Linux releases are self-contained LTO `musl` binaries (no GPU, ~6–14 MB RAM), Sculta runs almost anywhere:
 
 | Environment | Providers / Runtimes | How to Run |
 |---|---|---|
@@ -372,6 +372,22 @@ Verified across **100 diverse 3D models & assemblies** spanning `um`/`mm`/`cm`/`
 | **Layer A `sculta lint` (28-model Track D suite)** | — | **0% FPR · 100% Recall** | **0 extra tokens** on clean `--critique` |
 
 Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_BENCHMARK_REPORT.md) · [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md) · [`bench/results/stress_matrix_100.json`](bench/results/stress_matrix_100.json).
+
+### 5. `v0.5.0` Native Performance Overhaul (46 Passes, Apple Silicon)
+
+Across 46 low-level optimization passes targeting the `Sculta-Pipe` evaluator, BVH4 boolean kernel, primitive/invariant builders, STEP/GLB exporters, and software PNG/JPEG renderer, `v0.5.0` preserves deterministic watertight geometry and byte-identical rendered/exported outputs across native and WASM:
+
+| Workload | Baseline | **`v0.5.0`** | Improvement |
+|---|---:|---:|---:|
+| **`pipe_macro_128`** (script macro expansion) | 1.806 ms | **0.286 ms** | **6.3× faster** |
+| **`pipe_grid_64`** (parametric grid script) | 0.581 ms | **0.173 ms** | **3.4× faster** |
+| **`prim_spheres_32`** (primitives + invariants) | 5.229 ms | **1.747 ms** | **3.0× faster** |
+| **`pipe_edit_loop`** (incremental script edit) | 0.209 ms | **0.082 ms** | **2.5× faster** |
+| **`sphere48_union`** (curved CSG boolean) | 4.686 ms | **2.482 ms** | **1.9× faster** |
+| **`step_plate24` / `glb_plate24`** (STEP AP214 / GLB export) | — | **0.196 ms / 0.315 ms** | **1.5×–1.6× faster** |
+| **Incremental 16-part PNG previews** (256–1024 px, ISO & quad) | Pre-series renderer | **`4.905 ms`** (`1024px` quad) | **40%–65% less time** |
+
+*Measured on Apple Silicon (macOS) in alternating paired release runs; Linux and WASM builds share the portable Rust improvements without claiming macOS timings as Linux numbers.*
 
 ---
 
