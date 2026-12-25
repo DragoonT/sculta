@@ -1,7 +1,8 @@
-//! Ultra-fast (<3 ms), zero-dependency pure-Rust headless software 3D preview renderer.
+//! Ultra-fast (<6 ms), zero-dependency pure-Rust headless software 3D preview renderer.
 //!
 //! Renders a 2x2 multi-view studio contact sheet (Front / Right / Top / Isometric 3/4)
-//! with Z-buffered hemisphere+key+rim shading, per-face PBR base colors, sharp feature-edge
+//! with Z-buffered Cook-Torrance GGX PBR shading, procedural studio softbox environment
+//! reflections, ACES filmic tone mapping, soft ISO ground contact shadows, sharp feature-edge
 //! overlays, and a zero-dependency pure-Rust PNG encoder (for VLM visual inspection without
 //! needing a GPU, X11/Wayland, or Blender).
 
@@ -24,6 +25,234 @@ pub(crate) use projection::ProjectionCache;
 mod jpeg;
 pub use camera::Camera;
 use camera::Frame;
+
+/// Exact IEC 61966-2-1 display sRGB [0..1] to linear RGB.
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Fast 1024-entry lookup table for linear [0..1] -> display sRGB u8 (zero powf per pixel).
+#[inline]
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    static LUT: OnceLock<[u8; 1025]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = [0u8; 1025];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 1024.0;
+            let s = if x <= 0.0031308 {
+                12.92 * x
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+        t
+    });
+    let idx = (c.clamp(0.0, 1.0) * 1024.0 + 0.5) as usize;
+    lut[idx.min(1024)]
+}
+
+/// Smooth Narkowicz ACES filmic tone mapping (neutral, highlight-preserving rolloff).
+#[inline]
+fn aces_filmic(x: f32) -> f32 {
+    let x = x.max(0.0);
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn norm3(v: [f32; 3]) -> [f32; 3] {
+    let l2 = dot3(v, v);
+    if l2 > 1e-12 {
+        let inv = l2.sqrt().recip();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+#[inline]
+fn v3_f32(v: Vec3) -> [f32; 3] {
+    [v.x as f32, v.y as f32, v.z as f32]
+}
+
+/// Achromatic studio 3-point + procedural softbox environment rig per camera view.
+#[derive(Clone, Copy)]
+struct StudioRig {
+    right: [f32; 3],
+    up: [f32; 3],
+    key_dir: [f32; 3],
+    fill_dir: [f32; 3],
+    rim_dir: [f32; 3],
+}
+
+impl StudioRig {
+    fn from_cam(cam: OrthoCam) -> Self {
+        let key_dir = (cam.right * 0.48 + cam.up * 0.62 - cam.fwd * 0.62).normalized();
+        let fill_dir = (-cam.right * 0.66 + cam.up * 0.30 - cam.fwd * 0.52).normalized();
+        let rim_dir = (-cam.right * 0.32 + cam.up * 0.72 + cam.fwd * 0.62).normalized();
+        Self {
+            right: v3_f32(cam.right),
+            up: v3_f32(cam.up),
+            key_dir: v3_f32(key_dir),
+            fill_dir: v3_f32(fill_dir),
+            rim_dir: v3_f32(rim_dir),
+        }
+    }
+
+    /// Procedural neutral studio softbox environment radiance along reflection vector `r`.
+    #[inline]
+    fn env_radiance(&self, r: [f32; 3], roughness: f32) -> f32 {
+        let ru = dot3(r, self.right);
+        let rv = dot3(r, self.up);
+        let sky = 0.24 + 0.52 * smoothstep(-0.18, 0.65, rv);
+        let top_box = 1.35 * smoothstep(0.42, 0.84, rv) * (1.0 - 0.35 * smoothstep(0.55, 0.95, ru.abs()));
+        let key_card = 0.78 * smoothstep(0.24, 0.78, ru) * smoothstep(-0.08, 0.48, rv);
+        let fill_card = 0.34 * smoothstep(0.30, 0.85, -ru) * smoothstep(-0.15, 0.45, rv);
+        let horizon_dip = 0.14 * (1.0 - smoothstep(0.0, 0.22, rv.abs()));
+        let sharp = (sky + top_box + key_card + fill_card - horizon_dip).max(0.10);
+        let blur = (roughness * roughness).clamp(0.0, 1.0);
+        sharp + (0.56 - sharp) * blur
+    }
+}
+
+/// Precomputed per-triangle linear PBR constants.
+#[derive(Clone, Copy)]
+struct PbrMat {
+    diffuse_col: [f32; 3],
+    f0: [f32; 3],
+    emissive_lin: [f32; 3],
+    roughness: f32,
+    a2: f32,
+    k_geom: f32,
+    f_env_cap: [f32; 3],
+}
+
+impl PbrMat {
+    #[inline]
+    fn new(base_srgb: [f32; 3], emissive_srgb: [f32; 3], metallic: f32, roughness: f32) -> Self {
+        let m = metallic.clamp(0.0, 1.0);
+        let r = roughness.clamp(0.08, 1.0);
+        let alb = base_srgb.map(srgb_to_linear);
+        let f0 = [
+            0.04 + (alb[0] - 0.04) * m,
+            0.04 + (alb[1] - 0.04) * m,
+            0.04 + (alb[2] - 0.04) * m,
+        ];
+        let kd = 1.0 - m;
+        let diffuse_col = [alb[0] * kd, alb[1] * kd, alb[2] * kd];
+        let emissive_lin = emissive_srgb.map(|c| {
+            if c <= 1.0 {
+                srgb_to_linear(c)
+            } else {
+                c * c
+            }
+        });
+        let alpha = r * r;
+        let a2 = (alpha * alpha).max(1e-4);
+        let rp1 = r + 1.0;
+        let k_geom = (rp1 * rp1) * 0.125;
+        let one_minus_r = 1.0 - r;
+        let f_env_cap = [
+            one_minus_r.max(f0[0]),
+            one_minus_r.max(f0[1]),
+            one_minus_r.max(f0[2]),
+        ];
+        Self {
+            diffuse_col,
+            f0,
+            emissive_lin,
+            roughness: r,
+            a2,
+            k_geom,
+            f_env_cap,
+        }
+    }
+
+    /// Evaluate linear Cook-Torrance GGX + studio softbox IBL + ACES filmic -> display sRGB [0..255].
+    #[inline]
+    fn shade_f32(&self, n: [f32; 3], v: [f32; 3], rig: &StudioRig) -> [f32; 3] {
+        let ndotv = dot3(n, v).max(0.001);
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        let g1_v = ndotv * (1.0 - self.k_geom) + self.k_geom;
+
+        let mut lo = [0.0f32; 3];
+        let lights = [
+            (rig.key_dir, 2.35f32),
+            (rig.fill_dir, 0.48f32),
+            (rig.rim_dir, 0.85f32),
+        ];
+        for (l, rad) in lights {
+            let ndotl = dot3(n, l);
+            if ndotl <= 0.0 {
+                continue;
+            }
+            let h = norm3([l[0] + v[0], l[1] + v[1], l[2] + v[2]]);
+            let ndoth = dot3(n, h).max(0.0);
+            let vdoth = dot3(v, h).max(0.0);
+
+            let denom = ndoth * ndoth * (self.a2 - 1.0) + 1.0;
+            let ndf = self.a2 / (std::f32::consts::PI * denom * denom).max(1e-6);
+            let g1_l = ndotl * (1.0 - self.k_geom) + self.k_geom;
+            let vis = 0.25 / (g1_v * g1_l).max(1e-5);
+            let spec_scalar = (ndf * vis).min(12.0);
+
+            let omt = 1.0 - vdoth;
+            let fres = omt * omt * omt * omt * omt;
+            let scale = rad * ndotl;
+            for c in 0..3 {
+                let f = self.f0[c] + (1.0 - self.f0[c]) * fres;
+                let diff = (1.0 - f) * self.diffuse_col[c] * inv_pi;
+                let spec = f * spec_scalar;
+                lo[c] += (diff + spec) * scale;
+            }
+        }
+
+        let hemi = 0.5 + 0.5 * dot3(n, rig.up);
+        let amb_irrad = 0.16 + 0.42 * hemi;
+        let omv = 1.0 - ndotv;
+        let fres_v = omv * omv * omv * omv * omv;
+        let r_vec = [
+            2.0 * ndotv * n[0] - v[0],
+            2.0 * ndotv * n[1] - v[1],
+            2.0 * ndotv * n[2] - v[2],
+        ];
+        let env_rad = rig.env_radiance(r_vec, self.roughness);
+        let env_att = 1.0 / (1.0 + 0.65 * self.roughness * self.roughness);
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let f_env = self.f0[c] + (self.f_env_cap[c] - self.f0[c]) * fres_v;
+            let amb_diff = (1.0 - f_env) * self.diffuse_col[c] * amb_irrad;
+            let env_spec = f_env * env_rad * env_att;
+            let lin = (lo[c] + amb_diff + env_spec + self.emissive_lin[c]) * 1.15;
+            out[c] = linear_to_srgb_u8(aces_filmic(lin)) as f32;
+        }
+        out
+    }
+
+    #[inline]
+    fn shade_u8(&self, n: [f32; 3], v: [f32; 3], rig: &StudioRig) -> [u8; 3] {
+        let c = self.shade_f32(n, v, rig);
+        [c[0] as u8, c[1] as u8, c[2] as u8]
+    }
+}
 
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = const { RefCell::new(Framebuffer::empty()) };
@@ -4351,7 +4580,7 @@ impl TriGeom {
 }
 
 // Cold per-triangle shading payload loaded only when a triangle passes culling,
-// coverage, and depth testing (128 bytes).
+// coverage, and depth testing (136 bytes).
 #[derive(Clone, Copy)]
 struct TriShade {
     corner_n: [Vec3; 3],
@@ -4359,6 +4588,8 @@ struct TriShade {
     base: [[f32; 3]; 3],
     emissive: [f32; 3],
     alpha: f32,
+    metallic: f32,
+    roughness: f32,
     blend_slot: u32,
 }
 
@@ -4483,6 +4714,8 @@ impl DrawList {
                             base: DEFAULT_BASE,
                             emissive: ZERO_EMISSIVE,
                             alpha: 1.0,
+                            metallic: 0.15,
+                            roughness: 0.42,
                             blend_slot: 0,
                         });
                     }
@@ -4509,9 +4742,9 @@ impl DrawList {
             };
             let material = mesh.materials.get(f.mat_id as usize).or(default_material);
             let is_section_cap = mode == RenderMode::Section && f.has_tag("bisect_cap");
-            let (base_rgb, emissive_rgb, mut alpha, double_sided) =
+            let (base_rgb, emissive_rgb, mut alpha, metallic, roughness, double_sided) =
                 if mode == RenderMode::Wire {
-                    ([0.84, 0.85, 0.87], [0.0, 0.0, 0.0], 1.0, false)
+                    ([0.84, 0.85, 0.87], [0.0, 0.0, 0.0], 1.0, 0.0, 0.90, false)
                 } else if let Some(mat) = material {
                     let raw_a = mat.color[3].clamp(0.0, 1.0);
                     let trans = mat.transmission.clamp(0.0, 1.0);
@@ -4526,10 +4759,12 @@ impl DrawList {
                         [mat.color[0], mat.color[1], mat.color[2]],
                         [mat.emissive[0] * em_s, mat.emissive[1] * em_s, mat.emissive[2] * em_s],
                         eff_a,
+                        mat.metallic.clamp(0.0, 1.0),
+                        mat.roughness.clamp(0.08, 1.0),
                         mat.double_sided,
                     )
                 } else {
-                    ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, false)
+                    ([0.66, 0.75, 0.86], [0.0, 0.0, 0.0], 1.0, 0.15, 0.42, false)
                 };
             let has_mat = mode != RenderMode::Wire && material.is_some();
             let has_colors =
@@ -4592,6 +4827,8 @@ impl DrawList {
                         base,
                         emissive: emissive_rgb,
                         alpha,
+                        metallic,
+                        roughness,
                         blend_slot,
                     });
                 };
@@ -4617,6 +4854,8 @@ impl DrawList {
                         base: [base_rgb; 3],
                         emissive: emissive_rgb,
                         alpha,
+                        metallic,
+                        roughness,
                         blend_slot,
                     });
                 }
@@ -4636,8 +4875,9 @@ impl DrawList {
 #[cfg(not(target_arch = "wasm32"))]
 mod quad_pool {
     use super::{
-        apply_ssao_and_silhouettes, project_view_bounds, projection, rotate_rgb, DrawList,
-        Framebuffer, OnceLock, PreviewOptions, PreviewPart, RefCell, Vec3, ViewSpec,
+        apply_iso_ground_shadow, apply_ssao_and_silhouettes, norm3, project_view_bounds,
+        projection, rotate_rgb, v3_f32, DrawList, Framebuffer, IsoShadowProj, OnceLock, PbrMat,
+        PreviewOptions, PreviewPart, RefCell, StudioRig, Vec3, ViewSpec,
     };
     use std::cell::UnsafeCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -4888,8 +5128,8 @@ mod quad_pool {
         );
         let ssao_vp_local = (ssao_vp.0 - ox, ssao_vp.1 - oy, ssao_vp.2 - ox, ssao_vp.3 - oy);
 
-        let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-        let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+        let rig = StudioRig::from_cam(cam);
+        let view_v = norm3(v3_f32(-cam.fwd));
         let ox_f = ox as f32;
         let oy_f = oy as f32;
 
@@ -4913,53 +5153,41 @@ mod quad_pool {
                 if g.is_smooth() {
                     fb.raster_tri_gouraud_lazy(None, p0, p1, p2, local_vp, |rot| {
                         let s = &shades[ti];
-                        let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                            let nv = nv * flip;
-                            let ndotk = nv.dot(key_dir).max(0.0);
-                            let ndotf = nv.dot(fill_dir).max(0.0);
-                            let hemi = 0.5 + 0.5 * nv.z;
-                            let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                            [
-                                ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                            ]
-                        };
-                        rotate_rgb(
-                            shade(s.corner_n[0], s.base[0]),
-                            shade(s.corner_n[1], s.base[1]),
-                            shade(s.corner_n[2], s.base[2]),
-                            rot,
-                        )
+                        if g.uniform_base() {
+                            let pbr = PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness);
+                            rotate_rgb(
+                                pbr.shade_f32(norm3(v3_f32(s.corner_n[0] * flip)), view_v, &rig),
+                                pbr.shade_f32(norm3(v3_f32(s.corner_n[1] * flip)), view_v, &rig),
+                                pbr.shade_f32(norm3(v3_f32(s.corner_n[2] * flip)), view_v, &rig),
+                                rot,
+                            )
+                        } else {
+                            let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                                PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                    .shade_f32(norm3(v3_f32(nv * flip)), view_v, &rig)
+                            };
+                            rotate_rgb(
+                                shade(s.corner_n[0], s.base[0]),
+                                shade(s.corner_n[1], s.base[1]),
+                                shade(s.corner_n[2], s.base[2]),
+                                rot,
+                            )
+                        }
                     });
                 } else if g.uniform_base() {
                     fb.raster_tri_lazy(p0, p1, p2, local_vp, || {
                         let s = &shades[ti];
-                        let n = g.face_n * flip;
-                        let ndotk = n.dot(key_dir).max(0.0);
-                        let ndotf = n.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * n.z;
-                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                        [
-                            ((s.base[0][0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
-                            ((s.base[0][1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
-                            ((s.base[0][2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
-                        ]
+                        let n = norm3(v3_f32(g.face_n * flip));
+                        PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness)
+                            .shade_u8(n, view_v, &rig)
                     });
                 } else {
                     fb.raster_tri_gouraud_lazy(None, p0, p1, p2, local_vp, |rot| {
                         let s = &shades[ti];
-                        let n = g.face_n * flip;
-                        let ndotk = n.dot(key_dir).max(0.0);
-                        let ndotf = n.dot(fill_dir).max(0.0);
-                        let hemi = 0.5 + 0.5 * n.z;
-                        let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                        let n = norm3(v3_f32(g.face_n * flip));
                         let col = |base: [f32; 3]| {
-                            [
-                                ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                            ]
+                            PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                .shade_f32(n, view_v, &rig)
                         };
                         rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
                     });
@@ -5010,6 +5238,21 @@ mod quad_pool {
         }
 
         apply_ssao_and_silhouettes(fb, ssao_vp_local);
+        if label == "ISO" && !job.options.transparent {
+            apply_iso_ground_shadow(
+                fb,
+                job.parts,
+                IsoShadowProj {
+                    cam,
+                    vp: local_vp,
+                    cx: cx - ox as f64,
+                    cy: cy - oy as f64,
+                    u_mid,
+                    v_mid,
+                    scale,
+                },
+            );
+        }
         if ssao_vp_local.0 <= 0
             || ssao_vp_local.1 <= 0
             || ssao_vp_local.2 >= hx as i32
@@ -5472,9 +5715,7 @@ fn render_framebuffer(
                         ((cy + half_v).ceil() as i32 + 2).min(vp.3),
                     )
                 };
-                let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-                let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
-
+                let rig = StudioRig::from_cam(*cam);
                 let persp_frame = frame.filter(|f| f.perspective);
                 let paint_frame = |g: TriGeom| {
                     persp_frame.filter(|_| !g.uniform_base())
@@ -5503,58 +5744,47 @@ fn render_framebuffer(
                         let p1 = proj_verts[g.verts[1] as usize];
                         let p2 = proj_verts[g.verts[2] as usize];
                         let flip = if back_facing { -1.0 } else { 1.0 };
+                        let view_v = norm3(v3_f32(-view_dir));
                         if g.is_section_cap() {
                             fb.raster_tri_hatched(p0, p1, p2, [238, 146, 108], [72, 38, 30], vp);
                         } else if g.is_smooth() {
                             fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
                                 let s = &shades[ti];
-                                let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                                    let nv = nv * flip;
-                                    let ndotk = nv.dot(key_dir).max(0.0);
-                                    let ndotf = nv.dot(fill_dir).max(0.0);
-                                    let hemi = 0.5 + 0.5 * nv.z;
-                                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                                    [
-                                        ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                        ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                        ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                                    ]
-                                };
-                                rotate_rgb(
-                                    shade(s.corner_n[0], s.base[0]),
-                                    shade(s.corner_n[1], s.base[1]),
-                                    shade(s.corner_n[2], s.base[2]),
-                                    rot,
-                                )
+                                if g.uniform_base() {
+                                    let pbr = PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness);
+                                    rotate_rgb(
+                                        pbr.shade_f32(norm3(v3_f32(s.corner_n[0] * flip)), view_v, &rig),
+                                        pbr.shade_f32(norm3(v3_f32(s.corner_n[1] * flip)), view_v, &rig),
+                                        pbr.shade_f32(norm3(v3_f32(s.corner_n[2] * flip)), view_v, &rig),
+                                        rot,
+                                    )
+                                } else {
+                                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                                        PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                            .shade_f32(norm3(v3_f32(nv * flip)), view_v, &rig)
+                                    };
+                                    rotate_rgb(
+                                        shade(s.corner_n[0], s.base[0]),
+                                        shade(s.corner_n[1], s.base[1]),
+                                        shade(s.corner_n[2], s.base[2]),
+                                        rot,
+                                    )
+                                }
                             });
                         } else if g.uniform_base() {
                             fb.raster_tri_lazy(p0, p1, p2, vp, &mut || {
                                 let s = &shades[ti];
-                                let n = g.face_n * flip;
-                                let ndotk = n.dot(key_dir).max(0.0);
-                                let ndotf = n.dot(fill_dir).max(0.0);
-                                let hemi = 0.5 + 0.5 * n.z;
-                                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                                [
-                                    ((s.base[0][0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0) as u8,
-                                    ((s.base[0][1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0) as u8,
-                                    ((s.base[0][2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0) as u8,
-                                ]
+                                let n = norm3(v3_f32(g.face_n * flip));
+                                PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness)
+                                    .shade_u8(n, view_v, &rig)
                             });
                         } else {
                             fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
                                 let s = &shades[ti];
-                                let n = g.face_n * flip;
-                                let ndotk = n.dot(key_dir).max(0.0);
-                                let ndotf = n.dot(fill_dir).max(0.0);
-                                let hemi = 0.5 + 0.5 * n.z;
-                                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                                let n = norm3(v3_f32(g.face_n * flip));
                                 let col = |base: [f32; 3]| {
-                                    [
-                                        ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                        ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                        ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                                    ]
+                                    PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                        .shade_f32(n, view_v, &rig)
                                 };
                                 rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
                             });
@@ -5606,6 +5836,24 @@ fn render_framebuffer(
 
                 // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
                 apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+                if *label == "ISO" && !options.transparent {
+                    if let Some(ref m) = ortho_metrics {
+                        let ssf = ss as f64;
+                        apply_iso_ground_shadow(
+                            &mut fb,
+                            parts,
+                            IsoShadowProj {
+                                cam: *cam,
+                                vp,
+                                cx: m.cx * ssf,
+                                cy: m.cy * ssf,
+                                u_mid: m.u_mid,
+                                v_mid: m.v_mid,
+                                scale: m.scale * ssf,
+                            },
+                        );
+                    }
+                }
                 // If geometry touched the viewport border, `apply_ssao_and_silhouettes` skipped
                 // the 1px outer frame; fall back to `ssao_vp` bounds for soundness.
                 if ssao_vp.0 <= vp.0 || ssao_vp.1 <= vp.1 || ssao_vp.2 >= vp.2 || ssao_vp.3 >= vp.3 {
@@ -5626,18 +5874,14 @@ fn render_framebuffer(
                         let p0 = proj_verts[g.verts[0] as usize];
                         let p1 = proj_verts[g.verts[1] as usize];
                         let p2 = proj_verts[g.verts[2] as usize];
+                        let view_v = match persp_frame {
+                            Some(f) => norm3(v3_f32((f.eye - mesh.verts[g.verts[0] as usize]).normalized())),
+                            None => norm3(v3_f32(-cam.fwd)),
+                        };
                         fb.raster_tri_blend_lazy(paint_frame(g), p0, p1, p2, s.alpha, vp, &mut |rot| {
                             let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                                let nv = nv * flip;
-                                let ndotk = nv.dot(key_dir).max(0.0);
-                                let ndotf = nv.dot(fill_dir).max(0.0);
-                                let hemi = 0.5 + 0.5 * nv.z;
-                                let lum = (0.28 + 0.16 * hemi + 0.48 * ndotk + 0.18 * ndotf) as f32;
-                                [
-                                    ((base[0] * lum + s.emissive[0]) * 255.0).clamp(0.0, 255.0),
-                                    ((base[1] * lum + s.emissive[1]) * 255.0).clamp(0.0, 255.0),
-                                    ((base[2] * lum + s.emissive[2]) * 255.0).clamp(0.0, 255.0),
-                                ]
+                                PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                    .shade_f32(norm3(v3_f32(nv * flip)), view_v, &rig)
                             };
                             let n = if g.is_smooth() { s.corner_n } else { [g.face_n; 3] };
                             rotate_rgb(
@@ -6119,6 +6363,224 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
+}
+
+struct IsoShadowProj {
+    cam: OrthoCam,
+    vp: (i32, i32, i32, i32),
+    cx: f64,
+    cy: f64,
+    u_mid: f64,
+    v_mid: f64,
+    scale: f64,
+}
+
+/// Soft height-attenuated ground contact shadow rasterized onto a small blurred `z = min_z`
+/// floor grid and composited strictly onto background pixels (`zbuf > 1.5`) in ISO studio view.
+fn apply_iso_ground_shadow(fb: &mut Framebuffer, parts: &[PreviewPart<'_>], proj: IsoShadowProj) {
+    let IsoShadowProj {
+        cam,
+        vp,
+        cx,
+        cy,
+        u_mid,
+        v_mid,
+        scale,
+    } = proj;
+    let det = cam.right.x * cam.up.y - cam.right.y * cam.up.x;
+    if det.abs() < 1e-4 || parts.is_empty() || scale <= 1e-6 {
+        return;
+    }
+    let mut bb = crate::math::Aabb::empty();
+    let mut has_faces = false;
+    for part in parts {
+        if !part.mesh.faces.is_empty() {
+            has_faces = true;
+            for &v in &part.mesh.verts {
+                bb.include(v);
+            }
+        }
+    }
+    if !has_faces || !bb.is_valid() {
+        return;
+    }
+    let sz = bb.size();
+    let max_xy = sz.x.max(sz.y).max(1e-4);
+    let z_floor = bb.min.z;
+    let h_scale = (sz.z * 0.42).max(max_xy * 0.18).max(1e-4);
+    let pad = max_xy * 0.28;
+    let min_x = bb.min.x - pad;
+    let max_x = bb.max.x + pad;
+    let min_y = bb.min.y - pad;
+    let max_y = bb.max.y + pad;
+    let span_x = (max_x - min_x).max(1e-4);
+    let span_y = (max_y - min_y).max(1e-4);
+
+    const GRID: usize = 96;
+    let mut grid = [0.0f32; GRID * GRID];
+    let inv_gx = (GRID - 1) as f64 / span_x;
+    let inv_gy = (GRID - 1) as f64 / span_y;
+
+    for part in parts {
+        let mesh = part.mesh;
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let alpha = mesh
+                .materials
+                .get(f.mat_id as usize)
+                .map_or(1.0, |m| m.color[3] * (1.0 - m.transmission * 0.65));
+            if alpha < 0.25 {
+                continue;
+            }
+            for tri in mesh.triangulate_face(fi) {
+                let v0 = mesh.verts[tri[0]];
+                let v1 = mesh.verts[tri[1]];
+                let v2 = mesh.verts[tri[2]];
+                let h_avg = ((v0.z + v1.z + v2.z) * (1.0 / 3.0) - z_floor).max(0.0);
+                let hr = h_avg / h_scale;
+                let strength = (1.0 / (1.0 + hr * hr)) as f32 * alpha;
+                if strength < 0.02 {
+                    continue;
+                }
+                let gx0 = (v0.x - min_x) * inv_gx;
+                let gy0 = (v0.y - min_y) * inv_gy;
+                let gx1 = (v1.x - min_x) * inv_gx;
+                let gy1 = (v1.y - min_y) * inv_gy;
+                let gx2 = (v2.x - min_x) * inv_gx;
+                let gy2 = (v2.y - min_y) * inv_gy;
+                let x0 = gx0.min(gx1).min(gx2).floor().max(0.0) as usize;
+                let x1 = gx0.max(gx1).max(gx2).ceil().min((GRID - 1) as f64) as usize;
+                let y0 = gy0.min(gy1).min(gy2).floor().max(0.0) as usize;
+                let y1 = gy0.max(gy1).max(gy2).ceil().min((GRID - 1) as f64) as usize;
+                let area = (gx1 - gx0) * (gy2 - gy0) - (gy1 - gy0) * (gx2 - gx0);
+                if area.abs() <= 1e-6 {
+                    let ix = gx0.round().clamp(0.0, (GRID - 1) as f64) as usize;
+                    let iy = gy0.round().clamp(0.0, (GRID - 1) as f64) as usize;
+                    let slot = &mut grid[iy * GRID + ix];
+                    if strength > *slot {
+                        *slot = strength;
+                    }
+                    continue;
+                }
+                let sign = if area > 0.0 { 1.0 } else { -1.0 };
+                for gy in y0..=y1 {
+                    let py = gy as f64 + 0.5;
+                    for gx in x0..=x1 {
+                        let px = gx as f64 + 0.5;
+                        let e0 = ((gx1 - gx0) * (py - gy0) - (gy1 - gy0) * (px - gx0)) * sign;
+                        let e1 = ((gx2 - gx1) * (py - gy1) - (gy2 - gy1) * (px - gx1)) * sign;
+                        let e2 = ((gx0 - gx2) * (py - gy2) - (gy0 - gy2) * (px - gx2)) * sign;
+                        if e0 >= -0.5 && e1 >= -0.5 && e2 >= -0.5 {
+                            let slot = &mut grid[gy * GRID + gx];
+                            if strength > *slot {
+                                *slot = strength;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Three separable 5-tap Gaussian blur passes for a silky studio penumbra.
+    const K: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    let mut tmp = [0.0f32; GRID * GRID];
+    for _ in 0..3 {
+        for y in 0..GRID {
+            let row = y * GRID;
+            for x in 0..GRID {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in K.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - 2).clamp(0, (GRID - 1) as isize) as usize;
+                    acc += grid[row + sx] * kw;
+                }
+                tmp[row + x] = acc;
+            }
+        }
+        for y in 0..GRID {
+            for x in 0..GRID {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in K.iter().enumerate() {
+                    let sy = (y as isize + ki as isize - 2).clamp(0, (GRID - 1) as isize) as usize;
+                    acc += tmp[sy * GRID + x] * kw;
+                }
+                grid[y * GRID + x] = acc;
+            }
+        }
+    }
+
+    let corners = [
+        Vec3::new(min_x, min_y, z_floor),
+        Vec3::new(max_x, min_y, z_floor),
+        Vec3::new(max_x, max_y, z_floor),
+        Vec3::new(min_x, max_y, z_floor),
+    ];
+    let mut sx_min = vp.2 as f64;
+    let mut sx_max = vp.0 as f64;
+    let mut sy_min = vp.3 as f64;
+    let mut sy_max = vp.1 as f64;
+    for c in corners {
+        let sx = cx + (c.dot(cam.right) - u_mid) * scale;
+        let sy = cy - (c.dot(cam.up) - v_mid) * scale;
+        sx_min = sx_min.min(sx);
+        sx_max = sx_max.max(sx);
+        sy_min = sy_min.min(sy);
+        sy_max = sy_max.max(sy);
+    }
+    let px0 = (sx_min.floor() as i32).max(vp.0).max(0) as usize;
+    let px1 = (sx_max.ceil() as i32).min(vp.2).min(fb.w as i32) as usize;
+    let py0 = (sy_min.floor() as i32).max(vp.1).max(0) as usize;
+    let py1 = (sy_max.ceil() as i32).min(vp.3).min(fb.h as i32) as usize;
+    if px0 >= px1 || py0 >= py1 {
+        return;
+    }
+
+    let inv_scale = 1.0 / scale;
+    let inv_det = 1.0 / det;
+    let z_r = z_floor * cam.right.z;
+    let z_u = z_floor * cam.up.z;
+
+    let mut wrote = false;
+    for py in py0..py1 {
+        let v_cam = (cy - (py as f64 + 0.5)) * inv_scale + v_mid;
+        let rhs_v = v_cam - z_u;
+        let row = py * fb.w;
+        for px in px0..px1 {
+            if fb.zbuf[row + px] <= 1.5 {
+                continue;
+            }
+            let u_cam = ((px as f64 + 0.5) - cx) * inv_scale + u_mid;
+            let rhs_u = u_cam - z_r;
+            let wx = (cam.up.y * rhs_u - cam.right.y * rhs_v) * inv_det;
+            let wy = (cam.right.x * rhs_v - cam.up.x * rhs_u) * inv_det;
+            let fx = (wx - min_x) * inv_gx;
+            let fy = (wy - min_y) * inv_gy;
+            if fx < 0.0 || fy < 0.0 || fx >= (GRID - 1) as f64 || fy >= (GRID - 1) as f64 {
+                continue;
+            }
+            let ix = fx as usize;
+            let iy = fy as usize;
+            let tx = (fx - ix as f64) as f32;
+            let ty = (fy - iy as f64) as f32;
+            let s00 = grid[iy * GRID + ix];
+            let s10 = grid[iy * GRID + ix + 1];
+            let s01 = grid[(iy + 1) * GRID + ix];
+            let s11 = grid[(iy + 1) * GRID + ix + 1];
+            let s = (s00 * (1.0 - tx) + s10 * tx) * (1.0 - ty)
+                + (s01 * (1.0 - tx) + s11 * tx) * ty;
+            if s > 0.005 {
+                let shade = 1.0 - (s * 0.16).min(0.18);
+                let ci = (row + px) * 3;
+                fb.rgb[ci] = (fb.rgb[ci] as f32 * shade) as u8;
+                fb.rgb[ci + 1] = (fb.rgb[ci + 1] as f32 * shade) as u8;
+                fb.rgb[ci + 2] = (fb.rgb[ci + 2] as f32 * shade) as u8;
+                wrote = true;
+            }
+        }
+    }
+    if wrote {
+        fb.record_dirty(px0 as i32, py0 as i32, px1 as i32, py1 as i32);
+        fb.mark_row_rect(px0 as i32, py0 as i32, px1 as i32, py1 as i32);
+    }
 }
 
 /// Fast 4-wide SIMD screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
@@ -8990,6 +9452,47 @@ mod camera_tests {
         assert!(
             flat_away[0].abs_diff(smooth_away[0]) <= 15,
             "flat away pixel {flat_away:?} should match smooth away pixel {smooth_away:?} without .abs() brightening"
+        );
+    }
+
+    #[test]
+    fn pbr_metallic_and_roughness_differentiate_materials() {
+        let render_peak_and_range = |metallic: f32, roughness: f32| -> (u8, u8) {
+            let mut s = crate::primitives::make_sphere(1.0, 32, 20, 0);
+            let mat_id = s.add_material(crate::mesh::Material {
+                name: "test".into(),
+                color: [0.55, 0.58, 0.62, 1.0],
+                metallic,
+                roughness,
+                ..Default::default()
+            });
+            for f in &mut s.faces {
+                f.mat_id = mat_id;
+            }
+            render_view_png_bytes(&s, 192, "iso").unwrap();
+            RENDER_POOL.with(|pool| {
+                let fb = pool.borrow();
+                let mut lo = 255u8;
+                let mut hi = 0u8;
+                for i in 0..fb.zbuf.len() {
+                    if fb.zbuf[i] < 2.0 {
+                        let lum = ((fb.rgb[i * 3] as u16
+                            + fb.rgb[i * 3 + 1] as u16
+                            + fb.rgb[i * 3 + 2] as u16)
+                            / 3) as u8;
+                        lo = lo.min(lum);
+                        hi = hi.max(lum);
+                    }
+                }
+                (lo, hi)
+            })
+        };
+
+        let (m_lo, m_hi) = render_peak_and_range(0.95, 0.14);
+        let (d_lo, d_hi) = render_peak_and_range(0.0, 0.90);
+        assert!(
+            m_hi > d_hi + 20 && (m_hi - m_lo) > (d_hi - d_lo) + 25,
+            "expected polished metal ({m_lo}..{m_hi}) to exceed matte dielectric ({d_lo}..{d_hi}) in highlight & contrast"
         );
     }
 }
