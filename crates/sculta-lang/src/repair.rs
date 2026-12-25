@@ -41,7 +41,7 @@ pub(crate) fn synonym(name: &str) -> Option<Synonym> {
         "colour" => Rename("color"),
         "linear_pattern" => Rename("array"),
         "polar_pattern" | "circular_pattern" | "polar_array" => Rename("radial"),
-        "hole" | "cbore_hole" | "csk_hole" | "cboreHole" | "cskHole" => {
+        "hole" | "cbore_hole" | "csk_hole" | "cborehole" | "cskhole" => {
             Hint("no hole op: | cut(cyl(r, h)) with h taller than the part")
         }
         "linear_extrude" | "polygon" | "polyline" => Hint("use extrude2d([(x,y),...], z0, z1)"),
