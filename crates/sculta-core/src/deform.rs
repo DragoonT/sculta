@@ -1102,7 +1102,7 @@ fn solidify_trimmed_z_caps(
 /// x, y or z in either case, as mirror and align take it. Any other letter used to mean z.
 fn check_axis(axis: char) -> Result<(), String> {
     match axis.to_ascii_lowercase() {
-        'x' | 'y' | 'z' => Ok(()),
+        'x'..='z' => Ok(()),
         _ => Err(format!("invalid deform axis '{axis}' (use x, y, z)")),
     }
 }

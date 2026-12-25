@@ -812,7 +812,7 @@ fn shear_dir(v: Option<&Val>, axis: char, ctx: &str) -> Result<(char, f64), Stri
                 .chars()
                 .next()
                 .ok_or_else(|| format!("{ctx}: invalid shear dir '{s}' (use x, y, z, -x, -y, -z)"))?;
-            if rest.len() != ch.len_utf8() || !matches!(ch.to_ascii_lowercase(), 'x' | 'y' | 'z') {
+            if rest.len() != ch.len_utf8() || !matches!(ch.to_ascii_lowercase(), 'x'..='z') {
                 return Err(format!(
                     "{ctx}: invalid shear dir '{s}' (use x, y, z, -x, -y, -z)"
                 ));
