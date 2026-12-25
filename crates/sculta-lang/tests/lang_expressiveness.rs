@@ -951,3 +951,109 @@ fn test_load_warns_about_dropped_glb_features() {
         obs.text
     );
 }
+
+#[test]
+fn test_per_corner_fillet2d_and_extrude2d_planes() {
+    let (s, _) = eval_strict(
+        r#"
+_prof = fillet2d([(0, 0, 0), (16, 0, 2.0), (16, 10, 1.5), (0, 10, 0)], segs=4)
+side_xz = extrude2d(_prof, -3, 3, plane="xz")
+end_yz = extrude2d(_prof, -2, 2, plane="yz")
+piped_xz = rect2d(10, 6) | fillet2d(1.5) | extrude2d(-1.5, 1.5, plane="xz")
+open_poly = fillet2d([(0, 0), (10, 0), (10, 10)], r=2.0, segs=4, closed=false)
+path_len = len(open_poly)
+marker = box(path_len, 1, 1, at=(30, 0, 0))
+"#,
+    );
+    let xz = s.get_part("side_xz").unwrap();
+    let inv_xz = MeshInvariants::compute(xz);
+    assert!(inv_xz.watertight && inv_xz.non_manifold_edges == 0 && inv_xz.boundary_edges == 0);
+    let sz_xz = xz.aabb().size();
+    assert!((sz_xz.x - 16.0).abs() < 1e-4 && (sz_xz.y - 6.0).abs() < 1e-4 && (sz_xz.z - 10.0).abs() < 1e-4);
+
+    let yz = s.get_part("end_yz").unwrap();
+    let inv_yz = MeshInvariants::compute(yz);
+    assert!(inv_yz.watertight && inv_yz.non_manifold_edges == 0 && inv_yz.boundary_edges == 0);
+    let sz_yz = yz.aabb().size();
+    assert!((sz_yz.x - 4.0).abs() < 1e-4 && (sz_yz.y - 16.0).abs() < 1e-4 && (sz_yz.z - 10.0).abs() < 1e-4);
+
+    let pxz = s.get_part("piped_xz").unwrap();
+    let inv_pxz = MeshInvariants::compute(pxz);
+    assert!(inv_pxz.watertight && (pxz.aabb().size().y - 3.0).abs() < 1e-4);
+
+    let m = s.get_part("marker").unwrap();
+    assert!(m.aabb().size().x >= 5.0);
+}
+
+#[test]
+fn test_multiline_plus_continuation() {
+    let (s, _) = eval_strict(
+        r#"
+pts = [(0, 0), (10, 0)]
+  + [(10, 6), (0, 6)]
+total = 1.0 +
+  2.0
+  + 3.0
+plate = extrude2d(pts, 0, total)
+"#,
+    );
+    let m = s.get_part("plate").unwrap();
+    let inv = MeshInvariants::compute(m);
+    assert!(inv.watertight && (m.aabb().size().z - 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_map_surface_project_wrap_and_radial() {
+    let (s, _) = eval_strict(
+        r#"
+_dome = sphere(10, segs=32, rings=16)
+proj_bar = box(4, 1.5, 1.0) | map_surface(_dome, mode="project", dir="top", offset=-0.1, subdivs=4)
+
+_cyl = cyl(8, 20, segs=48)
+wrap_rib = box(10, 1.2, 1.2) | map_surface(_cyl, mode="wrap", axis=z, offset=-0.1, subdivs=4)
+
+rad_fin = box(6, 1.0, 1.0) | map_surface(_dome, mode="radial", dir="top", offset=-0.1, subdivs=4)
+"#,
+    );
+    for name in ["proj_bar", "wrap_rib", "rad_fin"] {
+        let m = s.get_part(name).unwrap();
+        let inv = MeshInvariants::compute(m);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.volume > 0.1,
+            "{name} failed invariants: {inv:?}"
+        );
+    }
+}
+
+#[test]
+fn test_visual_lint_profile_and_compact_fresh_diff() {
+    let (s, obs) = eval_strict(
+        r#"
+p1 = box(20, 20, 10, at=(0, 0, 5))
+p2 = cyl(1.2, 4, at=(0, 0, 9.5))
+p3 = box(2, 2, 2, at=(30, 0, 1))
+p4 = box(2, 2, 2, at=(35, 0, 1))
+p5 = box(2, 2, 2, at=(40, 0, 1))
+p6 = box(2, 2, 2, at=(45, 0, 1))
+p7 = box(2, 2, 2, at=(50, 0, 1))
+"#,
+    );
+    assert!(obs.text.contains("diff: +7 parts"), "expected compact fresh diff:\n{}", obs.text);
+
+    let rep_general = s.lint(sculta_core::LintOptions::for_profile(sculta_core::LintProfile::General));
+    assert!(
+        rep_general.findings.iter().any(|f| f.code == "PART_INTERSECTION"),
+        "general profile should flag seated pin overlap"
+    );
+
+    let rep_visual = s.lint(sculta_core::LintOptions::for_profile(sculta_core::LintProfile::Visual));
+    assert!(
+        !rep_visual.findings.iter().any(|f| f.code == "PART_INTERSECTION"),
+        "visual profile should allow seated small-hardware overlap: {:?}",
+        rep_visual.findings
+    );
+    assert!(
+        rep_visual.contacts.iter().any(|c| c.kind == sculta_core::ContactKind::Intersecting),
+        "visual profile should still report contact graph entry"
+    );
+}

@@ -1840,3 +1840,564 @@ pub fn deform_noise(
     out.clear_certs();
     Ok(out)
 }
+
+/// How a detail mesh is mapped onto a target surface in [`map_surface`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceMapMode {
+    /// Orthographic ray projection onto `target` from outward direction `dir`.
+    #[default]
+    Project,
+    /// Cylindrical radial-inward wrap around `axis` (maps detail X->angle, Y->axial, Z->normal height).
+    Wrap,
+    /// Spherical radial projection toward `target`'s bounding-box center.
+    Radial,
+}
+
+impl SurfaceMapMode {
+    /// Parse a surface-map mode (`"project"`, `"wrap"`, or `"radial"`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "project" | "planar" | "ortho" => Ok(Self::Project),
+            "wrap" | "cyl" | "cylindrical" => Ok(Self::Wrap),
+            "radial" | "sphere" | "spherical" => Ok(Self::Radial),
+            other => Err(format!(
+                "map_surface: unknown mode '{other}' (expected \"project\", \"wrap\", or \"radial\")"
+            )),
+        }
+    }
+}
+
+/// Which height plane of the detail mesh sits at `surface + normal * offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceAnchor {
+    /// Minimum height of the detail sits on the surface (protrudes outward).
+    #[default]
+    Base,
+    /// Mid-height of the detail straddles the surface.
+    Center,
+    /// Maximum height of the detail sits flush with the surface (recesses inward).
+    Top,
+}
+
+impl SurfaceAnchor {
+    /// Parse an anchor name (`"base"`, `"center"`, or `"top"`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base" | "min" | "bottom" => Ok(Self::Base),
+            "center" | "mid" | "middle" => Ok(Self::Center),
+            "top" | "max" => Ok(Self::Top),
+            other => Err(format!(
+                "map_surface: unknown anchor '{other}' (expected \"base\", \"center\", or \"top\")"
+            )),
+        }
+    }
+}
+
+/// Parameters controlling [`map_surface`].
+#[derive(Debug, Clone, Copy)]
+pub struct MapSurfaceParams {
+    pub mode: SurfaceMapMode,
+    /// Outward side direction for [`SurfaceMapMode::Project`] (default `+Z`).
+    pub dir: Vec3,
+    /// Revolution/wrap axis (`'x'`, `'y'`, or `'z'`) for [`SurfaceMapMode::Wrap`].
+    pub axis: char,
+    /// Extra signed displacement along the target's outward surface normal.
+    pub offset: f64,
+    /// Height reference plane on the detail mesh.
+    pub anchor: SurfaceAnchor,
+    /// Center azimuth angle (degrees) for [`SurfaceMapMode::Wrap`].
+    pub angle_deg: f64,
+    /// Optional angular span (degrees) for [`SurfaceMapMode::Wrap`]; `0.0` preserves 1:1 arc length.
+    pub span_deg: f64,
+    /// Subdivision passes (`0` = auto edge-length refinement relative to target size, `1..=4` explicit).
+    pub subdivs: usize,
+}
+
+impl Default for MapSurfaceParams {
+    fn default() -> Self {
+        Self {
+            mode: SurfaceMapMode::Project,
+            dir: Vec3::Z,
+            axis: 'z',
+            offset: 0.0,
+            anchor: SurfaceAnchor::Base,
+            angle_deg: 0.0,
+            span_deg: 0.0,
+            subdivs: 0,
+        }
+    }
+}
+
+struct SurfTri {
+    v: [Vec3; 3],
+    vn: [Vec3; 3],
+    fnrm: Vec3,
+    aabb: crate::math::Aabb,
+}
+
+struct SurfaceQuery {
+    tris: Vec<SurfTri>,
+    bvh: crate::bvh4::Bvh4,
+}
+
+impl SurfaceQuery {
+    fn build(mesh: &PolyMesh) -> Result<Self, String> {
+        use crate::math::Aabb;
+        let mut raw_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(mesh.faces.len() * 2);
+        let mut vert_tris: Vec<SmallVec<[usize; 8]>> = vec![SmallVec::new(); mesh.verts.len()];
+        for fi in 0..mesh.faces.len() {
+            for tri in mesh.triangulate_face(fi) {
+                let a = mesh.verts[tri[0]];
+                let b = mesh.verts[tri[1]];
+                let c = mesh.verts[tri[2]];
+                let cr = (b - a).cross(c - a);
+                let area2 = cr.len();
+                if area2 <= 1e-18 {
+                    continue;
+                }
+                let ti = raw_tris.len();
+                raw_tris.push((tri, cr / area2, area2));
+                for &vi in &tri {
+                    vert_tris[vi].push(ti);
+                }
+            }
+        }
+        if raw_tris.is_empty() {
+            return Err("map_surface: target mesh has no valid triangles".into());
+        }
+        // Crease-aware area-weighted vertex normals (exclude faces > 60 deg away so flat caps
+        // never tilt smooth cylindrical/lofted side normals).
+        let mut tris = Vec::with_capacity(raw_tris.len());
+        for (idx, &(vidx, fnrm, _)) in raw_tris.iter().enumerate() {
+            let mut vn = [fnrm; 3];
+            for (k, &vi) in vidx.iter().enumerate() {
+                let mut acc = Vec3::ZERO;
+                for &tj in &vert_tris[vi] {
+                    let (_, n2, area2) = raw_tris[tj];
+                    if tj == idx || n2.dot(fnrm) > 0.5 {
+                        acc += n2 * area2;
+                    }
+                }
+                if acc.len_sq() > 1e-18 {
+                    vn[k] = acc.normalized();
+                }
+            }
+            let v = [mesh.verts[vidx[0]], mesh.verts[vidx[1]], mesh.verts[vidx[2]]];
+            let mut aabb = Aabb::empty();
+            aabb.include(v[0]);
+            aabb.include(v[1]);
+            aabb.include(v[2]);
+            tris.push(SurfTri { v, vn, fnrm, aabb });
+        }
+        let bvh = crate::bvh4::Bvh4::build(
+            tris.len(),
+            |i| tris[i].aabb,
+            |i| tris[i].aabb.center(),
+        );
+        Ok(Self { tris, bvh })
+    }
+
+    /// Nearest ray hit (`t >= 0`) returning `(t, hit_point, smooth_outward_normal)`.
+    fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3, Vec3)> {
+        let mut best_t = f64::INFINITY;
+        let mut best_hit: Option<(Vec3, Vec3)> = None;
+        self.bvh
+            .traverse_ray_ordered(origin, dir, 1e-7, &mut best_t, |leaf, cur_best| {
+                for &idx in leaf {
+                    let tri = &self.tris[idx as usize];
+                    if let Some((t, u, v)) = ray_tri_mt(origin, dir, tri.v) {
+                        if t >= 0.0 && t < *cur_best {
+                            *cur_best = t;
+                            let w = (1.0 - u - v).clamp(0.0, 1.0);
+                            let u_c = u.clamp(0.0, 1.0);
+                            let v_c = v.clamp(0.0, 1.0);
+                            let n_raw = tri.vn[0] * w + tri.vn[1] * u_c + tri.vn[2] * v_c;
+                            let n = if n_raw.len_sq() > 1e-18 {
+                                n_raw.normalized()
+                            } else {
+                                tri.fnrm
+                            };
+                            best_hit = Some((origin + dir * t, n));
+                        }
+                    }
+                }
+            });
+        best_hit.map(|(p, n)| (best_t, p, n))
+    }
+
+    /// Closest surface point to `p`, returning `(point, smooth_outward_normal)`.
+    fn closest_point(&self, p: Vec3) -> (Vec3, Vec3) {
+        let query = crate::math::Aabb { min: p, max: p };
+        let mut best_d2 = f64::INFINITY;
+        let mut best_pn = (self.tris[0].v[0], self.tris[0].fnrm);
+        self.bvh
+            .traverse_closest(&query, &mut best_d2, false, |leaf, cur_d2| {
+                for &idx in leaf {
+                    let tri = &self.tris[idx as usize];
+                    let (q, [w0, w1, w2]) = closest_pt_on_tri_bary(p, tri.v[0], tri.v[1], tri.v[2]);
+                    let d2 = (p - q).len_sq();
+                    if d2 < *cur_d2 {
+                        *cur_d2 = d2;
+                        let n_raw = tri.vn[0] * w0 + tri.vn[1] * w1 + tri.vn[2] * w2;
+                        let n = if n_raw.len_sq() > 1e-18 {
+                            n_raw.normalized()
+                        } else {
+                            tri.fnrm
+                        };
+                        best_pn = (q, n);
+                        if d2 == 0.0 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+        best_pn
+    }
+}
+
+fn ray_tri_mt(origin: Vec3, dir: Vec3, v: [Vec3; 3]) -> Option<(f64, f64, f64)> {
+    const EDGE_EPS: f64 = 1e-7;
+    let e1 = v[1] - v[0];
+    let e2 = v[2] - v[0];
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() <= 1e-14 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = origin - v[0];
+    let u = tvec.dot(pvec) * inv_det;
+    if !(-EDGE_EPS..=1.0 + EDGE_EPS).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let bv = dir.dot(qvec) * inv_det;
+    if bv < -EDGE_EPS || u + bv > 1.0 + EDGE_EPS {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv_det;
+    if t >= -1e-9 {
+        Some((t.max(0.0), u, bv))
+    } else {
+        None
+    }
+}
+
+/// Closest point on triangle `(a, b, c)` together with barycentric weights `[wa, wb, wc]`.
+fn closest_pt_on_tri_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f64; 3]) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0]);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return (a + ab * v, [1.0 - v, v, 0.0]);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return (a + ac * w, [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return (b + (c - b) * w, [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    (a + ab * v + ac * w, [u, v, w])
+}
+
+/// Uniform T-junction-free 1-to-4 triangle refinement until longest edge `<= target_len`
+/// (or explicit `forced_passes` when `> 0`), capped at 40,000 triangles.
+fn subdivide_for_surface_map(
+    mesh: &PolyMesh,
+    target_len: f64,
+    forced_passes: usize,
+    op_id: u32,
+) -> PolyMesh {
+    let mut cur = triangulate_for_deform(mesh, op_id);
+    let max_passes = if forced_passes > 0 {
+        forced_passes.clamp(1, 4)
+    } else {
+        3
+    };
+    for _pass in 0..max_passes {
+        if cur.faces.len() * 4 > 40_000 {
+            break;
+        }
+        if forced_passes == 0 {
+            let mut max_e = 0.0f64;
+            for f in &cur.faces {
+                if f.verts.len() != 3 {
+                    continue;
+                }
+                for &(a, b) in &[
+                    (f.verts[0], f.verts[1]),
+                    (f.verts[1], f.verts[2]),
+                    (f.verts[2], f.verts[0]),
+                ] {
+                    max_e = max_e.max((cur.verts[a] - cur.verts[b]).len());
+                }
+            }
+            if max_e <= target_len * 1.15 {
+                break;
+            }
+        }
+        let mut next = PolyMesh::new();
+        next.verts = cur.verts.clone();
+        next.materials = cur.materials.clone();
+        next.smooth_angle_deg = cur.smooth_angle_deg;
+        next.weighted_normals = cur.weighted_normals;
+        next.pivot = cur.pivot;
+        let mut mid_cache: HashMap<(usize, usize), usize> =
+            HashMap::with_capacity(cur.faces.len() * 2);
+        let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
+            let k = edge_key(a, b);
+            *mid_cache.entry(k).or_insert_with(|| {
+                let p = (verts[a] + verts[b]) * 0.5;
+                let id = verts.len();
+                verts.push(p);
+                id
+            })
+        };
+        for f in &cur.faces {
+            if f.verts.len() != 3 {
+                continue;
+            }
+            let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
+            let ab = get_mid(a, b, &mut next.verts);
+            let bc = get_mid(b, c, &mut next.verts);
+            let ca = get_mid(c, a, &mut next.verts);
+            for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
+                next.faces[nf].mat_id = f.mat_id;
+                next.faces[nf].tags = f.tags.clone();
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Conformally wrap or project a detail mesh onto a curved `target` surface along its smooth
+/// outward normals, preserving watertight manifold topology.
+pub fn map_surface(
+    detail: &PolyMesh,
+    target: &PolyMesh,
+    params: &MapSurfaceParams,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if detail.faces.is_empty() {
+        return Err("map_surface: detail mesh is empty".into());
+    }
+    if target.faces.is_empty() {
+        return Err("map_surface: target mesh is empty".into());
+    }
+    if !params.offset.is_finite() || !params.angle_deg.is_finite() || !params.span_deg.is_finite() {
+        return Err("map_surface: offset, angle, and span must be finite numbers".into());
+    }
+    if params.span_deg < 0.0 {
+        return Err(format!(
+            "map_surface: span must be >= 0 (got {})",
+            params.span_deg
+        ));
+    }
+    if params.mode == SurfaceMapMode::Wrap {
+        check_axis(params.axis)?;
+    }
+
+    let surf = SurfaceQuery::build(target)?;
+    let tbb = target.aabb();
+    let tdiag = tbb.size().len().max(1e-6);
+
+    // Estimate wrap reference radius before subdivision so auto edge length matches curvature.
+    let (u_ax, v_ax, a_ax) = match params.axis {
+        'x' | 'X' => (Vec3::Y, Vec3::Z, Vec3::X),
+        'y' | 'Y' => (Vec3::Z, Vec3::X, Vec3::Y),
+        _ => (Vec3::X, Vec3::Y, Vec3::Z),
+    };
+    let tc = tbb.center();
+    let tc_a = tc.dot(a_ax);
+    let tc_uv = tc - a_ax * tc_a;
+    let dbb_init = detail.aabb();
+    let y_mid_init = 0.5 * (dbb_init.min.y + dbb_init.max.y);
+    let r_ref = if params.mode == SurfaceMapMode::Wrap {
+        let mut radii = Vec::with_capacity(16);
+        let probe_a = tc_a + y_mid_init;
+        let axis_pt = tc_uv + a_ax * probe_a;
+        let probe_r = tdiag + 1.0;
+        for k in 0..16 {
+            let th = (k as f64) * (2.0 * std::f64::consts::PI / 16.0);
+            let (st, ct) = th.sin_cos();
+            let r_dir = u_ax * ct + v_ax * st;
+            if let Some((_, hit_p, _)) = surf.raycast(axis_pt + r_dir * probe_r, -r_dir) {
+                let hr = (hit_p - axis_pt).len();
+                if hr > 1e-6 {
+                    radii.push(hr);
+                }
+            }
+        }
+        if !radii.is_empty() {
+            radii.sort_by(|a, b| a.total_cmp(b));
+            radii[radii.len() / 2]
+        } else {
+            let ru = tbb.size().dot(u_ax).abs() * 0.5;
+            let rv = tbb.size().dot(v_ax).abs() * 0.5;
+            (0.5 * (ru + rv)).max(1e-4)
+        }
+    } else {
+        tdiag * 0.5
+    };
+
+    let auto_len = if matches!(params.mode, SurfaceMapMode::Wrap | SurfaceMapMode::Radial) {
+        (tdiag / 20.0)
+            .min(r_ref * (std::f64::consts::PI / 16.0))
+            .max(1e-4)
+    } else {
+        (tdiag / 20.0).max(1e-4)
+    };
+    let mut out = subdivide_for_surface_map(detail, auto_len, params.subdivs, op_id);
+    out.surfaces.clear();
+    for f in &mut out.faces {
+        f.surface = None;
+    }
+
+    match params.mode {
+        SurfaceMapMode::Project => {
+            if params.dir.len_sq() <= 1e-18 {
+                return Err("map_surface: projection dir must be non-zero".into());
+            }
+            let d = params.dir.normalized();
+            let mut h_min = f64::INFINITY;
+            let mut h_max = f64::NEG_INFINITY;
+            for &v in &out.verts {
+                let h = v.dot(d);
+                h_min = h_min.min(h);
+                h_max = h_max.max(h);
+            }
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => h_min,
+                SurfaceAnchor::Center => 0.5 * (h_min + h_max),
+                SurfaceAnchor::Top => h_max,
+            };
+            let t_max = tbb.min.dot(d).max(tbb.max.dot(d)) + tdiag + 1.0;
+            for v in &mut out.verts {
+                let proj = v.dot(d);
+                let h = proj - h_ref;
+                let origin = *v + d * (t_max - proj);
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -d) {
+                    let n = if hit_n.dot(d) > 0.05 { hit_n } else { d };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp, cn) = surf.closest_point(*v);
+                    // Preserve tangential overhang at the nearest boundary depth so oversized cutters never collapse.
+                    let p_extrap = *v + d * (cp - *v).dot(d);
+                    let n = if cn.dot(d) > 0.05 { cn } else { d };
+                    *v = p_extrap + n * (h + params.offset);
+                }
+            }
+        }
+        SurfaceMapMode::Wrap => {
+            let dbb = out.aabb();
+            let x_mid = 0.5 * (dbb.min.x + dbb.max.x);
+            let x_span = (dbb.max.x - dbb.min.x).max(1e-6);
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => dbb.min.z,
+                SurfaceAnchor::Center => 0.5 * (dbb.min.z + dbb.max.z),
+                SurfaceAnchor::Top => dbb.max.z,
+            };
+            let angle_rad = params.angle_deg.to_radians();
+            let span_rad = params.span_deg.to_radians();
+            let max_r = tdiag + 1.0;
+            for v in &mut out.verts {
+                let theta = if params.span_deg > 0.0 {
+                    angle_rad + ((v.x - x_mid) / x_span) * span_rad
+                } else {
+                    angle_rad + v.x / r_ref
+                };
+                let axial = tc_a + v.y;
+                let h = v.z - h_ref;
+                let (st, ct) = theta.sin_cos();
+                let r_dir = u_ax * ct + v_ax * st;
+                let axis_pt = tc_uv + a_ax * axial;
+                let origin = axis_pt + r_dir * max_r;
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -r_dir) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp, cn) = surf.closest_point(axis_pt + r_dir * r_ref);
+                    let r_c = (cp - (tc_uv + a_ax * cp.dot(a_ax))).len().max(1e-4);
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir };
+                    *v = axis_pt + r_dir * r_c + n * (h + params.offset);
+                }
+            }
+        }
+        SurfaceMapMode::Radial => {
+            if params.dir.len_sq() <= 1e-18 {
+                return Err("map_surface: radial pole dir must be non-zero".into());
+            }
+            let pole = params.dir.normalized();
+            // Right-handed tangent basis (u_tan, v_tan, pole) at the pole.
+            let ref_up = if pole.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+            let u_tan = ref_up.cross(pole).normalized();
+            let v_tan = pole.cross(u_tan).normalized();
+            let dbb = out.aabb();
+            let h_ref = match params.anchor {
+                SurfaceAnchor::Base => dbb.min.z,
+                SurfaceAnchor::Center => 0.5 * (dbb.min.z + dbb.max.z),
+                SurfaceAnchor::Top => dbb.max.z,
+            };
+            // Measure reference dome radius along the pole (falling back to bbox half-diagonal).
+            let max_r = tdiag + 1.0;
+            let dome_r = surf
+                .raycast(tc + pole * max_r, -pole)
+                .map(|(_, p, _)| (p - tc).len())
+                .filter(|&r| r > 1e-6)
+                .unwrap_or(r_ref)
+                .max(1e-4);
+            let angle_rad = params.angle_deg.to_radians();
+            for v in &mut out.verts {
+                let rho = v.x.hypot(v.y);
+                let phi = (rho / dome_r).min(std::f64::consts::PI * 0.99);
+                let theta = v.y.atan2(v.x) + angle_rad;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = theta.sin_cos();
+                let r_dir = pole * cp + (u_tan * ct + v_tan * st) * sp;
+                let h = v.z - h_ref;
+                let origin = tc + r_dir * max_r;
+                if let Some((_, hit_p, hit_n)) = surf.raycast(origin, -r_dir) {
+                    let n = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir };
+                    *v = hit_p + n * (h + params.offset);
+                } else {
+                    let (cp_pt, cn) = surf.closest_point(tc + r_dir * dome_r);
+                    let n = if cn.dot(r_dir) > 0.05 { cn } else { r_dir };
+                    *v = cp_pt + n * (h + params.offset);
+                }
+            }
+        }
+    }
+
+    out.ensure_outward_winding();
+    Ok(out)
+}

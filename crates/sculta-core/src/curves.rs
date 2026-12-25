@@ -1395,6 +1395,267 @@ pub fn make_lens_2d(a: f64, b: f64, segs: usize) -> Result<Vec<(f64, f64)>, Stri
     Ok(pts)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SketchPlane {
+    /// Sketch `(x, y)`, extrude along `Z` (`(u, v, w) -> (u, v, w)`).
+    #[default]
+    Xy,
+    /// Side profile sketch `(x, z)`, extrude along `Y` (`(u, v, w) -> (u, w, v)`).
+    Xz,
+    /// Front/end profile sketch `(y, z)`, extrude along `X` (`(u, v, w) -> (w, u, v)`).
+    Yz,
+}
+
+impl SketchPlane {
+    /// Parse a plane name (`"xy"`, `"xz"`, or `"yz"`, case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "xy" => Ok(Self::Xy),
+            "xz" => Ok(Self::Xz),
+            "yz" => Ok(Self::Yz),
+            other => Err(format!(
+                "invalid plane '{other}' (expected \"xy\", \"xz\", or \"yz\")"
+            )),
+        }
+    }
+}
+
+/// Reorient an XY-extruded mesh onto `plane` without flipping the extrusion axis sign,
+/// keeping outward face winding, semantic cap tags, and analytic plane surfaces exact.
+pub fn orient_extrude_2d_plane(mesh: &mut PolyMesh, plane: SketchPlane) {
+    match plane {
+        SketchPlane::Xy => return,
+        SketchPlane::Xz => {
+            for v in &mut mesh.verts {
+                *v = Vec3::new(v.x, v.z, v.y);
+            }
+            // Swapping Y and Z has determinant -1; reverse loops to keep outward winding.
+            for f in &mut mesh.faces {
+                f.verts.reverse();
+            }
+        }
+        SketchPlane::Yz => {
+            // Cyclic permutation (x, y, z) -> (z, x, y) has determinant +1.
+            for v in &mut mesh.verts {
+                *v = Vec3::new(v.z, v.x, v.y);
+            }
+        }
+    }
+    mesh.ensure_outward_winding();
+    mesh.surfaces.clear();
+    for fi in 0..mesh.faces.len() {
+        let fnrm = mesh.face_normal(fi);
+        let is_cap = mesh.faces[fi].has_tag("top") || mesh.faces[fi].has_tag("bottom");
+        if is_cap {
+            let new_tag = match plane {
+                SketchPlane::Xy => unreachable!(),
+                SketchPlane::Xz => {
+                    if fnrm.y < 0.0 {
+                        "front"
+                    } else {
+                        "back"
+                    }
+                }
+                SketchPlane::Yz => {
+                    if fnrm.x < 0.0 {
+                        "left"
+                    } else {
+                        "right"
+                    }
+                }
+            };
+            mesh.faces[fi].tags.clear();
+            mesh.faces[fi].tags.push(crate::mesh::Tag::from(new_tag));
+        }
+        if fnrm.len_sq() > 0.5 {
+            let p0 = mesh.verts[mesh.faces[fi].verts[0]];
+            let sid = mesh.add_surface(AnalyticSurface::plane(p0, fnrm));
+            mesh.faces[fi].surface = Some(SurfaceRef::new(sid, true));
+        } else {
+            mesh.faces[fi].surface = None;
+        }
+    }
+}
+
+/// Round corners of a 2D polygon or open polyline with tangent circular arcs (`segs=1` produces a chamfer).
+///
+/// Each input element is `(x, y, radius)` where `radius == 0` keeps that corner sharp.
+/// Adjacent fillet trims sharing an edge are proportionally clamped so arcs never overlap or self-intersect.
+pub fn fillet_2d_per_corner(
+    pts_in: &[(f64, f64, f64)],
+    segs: usize,
+    closed: bool,
+) -> Result<Vec<(f64, f64)>, String> {
+    if pts_in.len() > 512 {
+        return Err(format!(
+            "fillet2d input length ({}) exceeds limit (512)",
+            pts_in.len()
+        ));
+    }
+    let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(pts_in.len());
+    for &(x, y, r) in pts_in {
+        if !x.is_finite() || !y.is_finite() || !r.is_finite() {
+            return Err("fillet2d requires finite coordinates and radii".into());
+        }
+        if r < 0.0 {
+            return Err(format!("fillet2d radius must be >= 0 (got {r})"));
+        }
+        if let Some(last) = pts.last() {
+            if (x - last.0).hypot(y - last.1) <= 1e-9 {
+                continue;
+            }
+        }
+        pts.push((x, y, r));
+    }
+    if closed && pts.len() > 1 {
+        let first = pts[0];
+        if let Some(last) = pts.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
+                pts.pop();
+            }
+        }
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if pts.len() < min_pts {
+        return Err(format!(
+            "fillet2d requires at least {min_pts} distinct 2D points (got {})",
+            pts.len()
+        ));
+    }
+    let n = pts.len();
+    if !closed && n == 2 {
+        return Ok(pts.into_iter().map(|(x, y, _)| (x, y)).collect());
+    }
+    let segs = segs.clamp(1, 64);
+
+    let mut d_req = vec![0.0f64; n];
+    let mut half_thetas = vec![0.0f64; n];
+    let mut u1s = vec![(0.0f64, 0.0f64); n];
+    let mut u2s = vec![(0.0f64, 0.0f64); n];
+
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            continue;
+        }
+        let r = pts[i].2;
+        if r <= 1e-9 {
+            continue;
+        }
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        let v1 = (prev.0 - curr.0, prev.1 - curr.1);
+        let v2 = (next.0 - curr.0, next.1 - curr.1);
+        let l1 = v1.0.hypot(v1.1);
+        let l2 = v2.0.hypot(v2.1);
+        if l1 <= 1e-9 || l2 <= 1e-9 {
+            continue;
+        }
+        let u1 = (v1.0 / l1, v1.1 / l1);
+        let u2 = (v2.0 / l2, v2.1 / l2);
+        let cross = u1.0 * u2.1 - u1.1 * u2.0;
+        if cross.abs() <= 1e-9 {
+            continue;
+        }
+        let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0);
+        let half_theta = 0.5 * dot.acos();
+        let tan_half = half_theta.tan();
+        if tan_half <= 1e-9 {
+            continue;
+        }
+        d_req[i] = r / tan_half;
+        half_thetas[i] = half_theta;
+        u1s[i] = u1;
+        u2s[i] = u2;
+    }
+
+    // Clamp adjacent corner trims proportionally against every shared edge so arcs never overlap.
+    let mut d_eff = d_req.clone();
+    let edge_count = if closed { n } else { n - 1 };
+    for e in 0..edge_count {
+        let i = e;
+        let j = (e + 1) % n;
+        let edge_len = (pts[j].0 - pts[i].0).hypot(pts[j].1 - pts[i].1);
+        let sum = d_req[i] + d_req[j];
+        let budget = edge_len * (1.0 - 1e-4);
+        if sum > budget && sum > 1e-12 {
+            let scale = budget / sum;
+            d_eff[i] = d_eff[i].min(d_req[i] * scale);
+            d_eff[j] = d_eff[j].min(d_req[j] * scale);
+        }
+    }
+
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(n * (segs + 1));
+    let push_pt = |out: &mut Vec<(f64, f64)>, p: (f64, f64)| {
+        if let Some(&last) = out.last() {
+            if (p.0 - last.0).hypot(p.1 - last.1) <= 1e-9 {
+                return;
+            }
+        }
+        out.push(p);
+    };
+
+    for i in 0..n {
+        let curr = (pts[i].0, pts[i].1);
+        let d = d_eff[i];
+        if d <= 1e-9 {
+            push_pt(&mut out, curr);
+            continue;
+        }
+        let u1 = u1s[i];
+        let u2 = u2s[i];
+        let r_eff = d * half_thetas[i].tan();
+        let bis_raw = (u1.0 + u2.0, u1.1 + u2.1);
+        let bis_len = bis_raw.0.hypot(bis_raw.1);
+        if r_eff <= 1e-9 || bis_len <= 1e-12 {
+            push_pt(&mut out, curr);
+            continue;
+        }
+        let t1 = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
+        let t2 = (curr.0 + u2.0 * d, curr.1 + u2.1 * d);
+        let bis = (bis_raw.0 / bis_len, bis_raw.1 / bis_len);
+        let dist_c = d.hypot(r_eff);
+        let cx = curr.0 + bis.0 * dist_c;
+        let cy = curr.1 + bis.1 * dist_c;
+        let a1 = (t1.1 - cy).atan2(t1.0 - cx);
+        let a2 = (t2.1 - cy).atan2(t2.0 - cx);
+        let mut da = a2 - a1;
+        while da <= -std::f64::consts::PI {
+            da += 2.0 * std::f64::consts::PI;
+        }
+        while da > std::f64::consts::PI {
+            da -= 2.0 * std::f64::consts::PI;
+        }
+        for k in 0..=segs {
+            let p = if k == 0 {
+                t1
+            } else if k == segs {
+                t2
+            } else {
+                let a = a1 + da * (k as f64 / segs as f64);
+                (cx + r_eff * a.cos(), cy + r_eff * a.sin())
+            };
+            push_pt(&mut out, p);
+        }
+    }
+
+    if closed && out.len() > 1 {
+        let first = out[0];
+        if let Some(&last) = out.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
+                out.pop();
+            }
+        }
+    }
+    if out.len() > 4096 {
+        return Err(format!(
+            "fillet2d output length ({}) exceeds limit (4096)",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod p25_curves_tests {
     use super::*;
