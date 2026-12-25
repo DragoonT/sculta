@@ -201,7 +201,7 @@ export class ScultaSession {
   /** Return revision & render/export staleness status. */
   syncStatus(): ScultaSyncStatus;
   /** Run deterministic Layer A geometric craftsmanship lint & assembly contact graph. */
-  lint(opts?: { includeRawBox?: boolean; profile?: "general" | "mechanical" | "print" }): ScultaLintReport;
+  lint(opts?: { includeRawBox?: boolean; profile?: "general" | "mechanical" | "print" | "visual" }): ScultaLintReport;
   /** Copy-on-write snapshot control: `checkpoint`, `rollback`, `undo`, or `reset`. */
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   /** Export a part to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, or `.png` bytes. */
@@ -241,7 +241,7 @@ export class ScultaEngine {
   constructor(instance: WebAssembly.Instance);
   /** Return the compact language reference or formal GBNF grammar. */
   spec(opts?: EngineSpecOptions): string;
-  /** Return an on-demand domain spec (`deform|curves|uv|remesh|scene`). */
+  /** Return an on-demand domain spec (`patterns|deform|curves|uv|remesh|scene|stdlib|limits`). */
   specTopic(topic: string): string;
   /** Create a new stateful modeling session. */
   createSession(): ScultaSession;
@@ -263,5 +263,5 @@ export function renderPng(code: string, size?: number, opts?: ExportOptions): Pr
 export function drawSvg(code: string, opts?: ExportOptions): Promise<string>;
 /** Return the compact language reference or formal GBNF grammar. */
 export function getSpec(opts?: SpecOptions): Promise<string>;
-/** Return an on-demand domain spec (`deform|curves|uv|remesh|scene`). */
+/** Return an on-demand domain spec (`patterns|deform|curves|uv|remesh|scene|stdlib|limits`). */
 export function getSpecTopic(topic: string, opts?: TopicOptions): Promise<string>;

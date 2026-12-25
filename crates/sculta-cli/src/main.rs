@@ -27,7 +27,7 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
         }
     }
 }
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str =
     "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]";
 const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
@@ -99,7 +99,7 @@ fn print_help() {
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
            sculta convert part.3mf part.glb\n\
            sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
-           sculta spec --topic deform     # also: curves, uv, remesh, scene, stdlib\n\
+           sculta spec --topic patterns   # also: deform, curves, uv, remesh, scene, stdlib, limits\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -333,7 +333,7 @@ fn main() {
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
                             eprintln!(
-                                "ERR: --topic requires value (deform|curves|uv|remesh|scene|stdlib|limits)"
+                                "ERR: --topic requires value (patterns|deform|curves|uv|remesh|scene|stdlib|limits)"
                             );
                             process::exit(2);
                         }
@@ -948,7 +948,7 @@ fn main() {
             }
             "--profile" => {
                 if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --profile requires value (general|mechanical|print)");
+                    eprintln!("ERR: --profile requires value (general|mechanical|print|visual)");
                     process::exit(2);
                 }
                 lint_profile = LintProfile::parse(&args[i + 1]).unwrap_or_else(|e| {

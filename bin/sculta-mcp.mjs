@@ -19,7 +19,8 @@ const VERSION = JSON.parse(
 ).version;
 
 const SPEC_RESOURCE_TOPICS = [
-  ["deform", "Deform, solidify, noise displacement, and smooth SDF booleans"],
+  ["patterns", "Multi-part hero prop decomposition, contoured profiles, and visual refinement"],
+  ["deform", "Deform, solidify, map_surface, noise displacement, and smooth SDF booleans"],
   ["curves", "2D sketches, 2D booleans, bezier/NURBS paths, and sweeps"],
   ["uv", "Smooth normals, MikkTSpace/radial tangents, LSCM UVs, and vcolor"],
   ["normals", "Smooth normals, tangents, UVs, and vertex color baking"],
@@ -204,7 +205,7 @@ function buildToolsSchema(specPipe) {
           part: { type: "string" },
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
+            enum: ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
             description: "Spec topic.",
           },
         },

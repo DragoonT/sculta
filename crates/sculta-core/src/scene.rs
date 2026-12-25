@@ -3774,6 +3774,12 @@ impl Scene {
     fn observe_impl(&self, elapsed_ms: f64, prev: ObservePrev<'_>) -> Observation {
         use std::fmt::Write as _;
         let has_prev = !matches!(prev, ObservePrev::None);
+        let prev_is_empty = match prev {
+            ObservePrev::None => true,
+            ObservePrev::Snap(s) => s.is_empty(),
+            ObservePrev::Map(m) => m.is_empty(),
+        };
+        let compact_fresh_diff = has_prev && prev_is_empty && self.parts.len() > 6;
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
         if self.boolean_approximate
@@ -3990,7 +3996,7 @@ impl Scene {
                         crate::export::push_fixed2_str(&mut diff, inv.bbox_max[2]);
                         diff.push(']');
                     }
-                } else {
+                } else if !compact_fresh_diff {
                     push_diff_sep(&mut diff);
                     diff.push('+');
                     diff.push_str(name);
@@ -4026,6 +4032,11 @@ impl Scene {
             push_diff_sep(&mut diff);
             diff.push('-');
             diff.push_str(old_name);
+        }
+        if compact_fresh_diff && diff.is_empty() {
+            diff.push('+');
+            crate::export::push_usize_str(&mut diff, self.parts.len());
+            diff.push_str(" parts");
         }
         if !unchanged_names.is_empty() {
             const MAX_LISTED: usize = 12;
@@ -4548,6 +4559,15 @@ impl Scene {
                 ContactKind::Intersecting => {
                     let intended = a.source.intents.contains("seated")
                         || b.source.intents.contains("seated");
+                    let seated_hardware = if opts.allow_seated_hardware_overlaps {
+                        let va = a.mesh().signed_volume().abs();
+                        let vb = b.mesh().signed_volume().abs();
+                        let max_v = va.max(vb);
+                        let min_v = va.min(vb);
+                        max_v > 1e-12 && min_v < 0.15 * max_v
+                    } else {
+                        false
+                    };
                     if intended {
                         findings.push(LintFinding {
                             severity: LintSeverity::Info,
@@ -4555,7 +4575,7 @@ impl Scene {
                             part: format!("{}<->{}", a.name, b.name),
                             message: "parts volumetrically interpenetrate (intended: seated)".into(),
                         });
-                    } else {
+                    } else if !seated_hardware {
                         findings.push(LintFinding {
                             severity: LintSeverity::Warn,
                             code: "PART_INTERSECTION".into(),

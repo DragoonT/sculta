@@ -525,7 +525,23 @@ section(flange, 0.0)
     );
     if (command === "eval" || command === "lint") {
       assert.ok(result.stdout.includes("--profile"), result.stdout);
+      assert.ok(result.stdout.includes("visual"), result.stdout);
     }
+  }
+  {
+    const seatedScript = "body = box(20, 20, 10, at=(0, 0, 5))\npin = cyl(1.2, 4, at=(0, 0, 9.5))\n";
+    const genRes = spawnSync(process.execPath, [cli, "eval", "--critique"], {
+      input: seatedScript,
+      encoding: "utf-8",
+    });
+    assert.equal(genRes.status, 0, genRes.stderr);
+    assert.ok(genRes.stdout.includes("PART_INTERSECTION"), genRes.stdout);
+    const visRes = spawnSync(process.execPath, [cli, "eval", "--profile", "visual"], {
+      input: seatedScript,
+      encoding: "utf-8",
+    });
+    assert.equal(visRes.status, 0, visRes.stderr);
+    assert.ok(!visRes.stdout.includes("PART_INTERSECTION"), visRes.stdout);
   }
   for (const [args, expected] of [
     [["help", "bogus"], ["unknown subcommand 'bogus'", "sculta --help"]],
@@ -869,9 +885,9 @@ section(flange, 0.0)
   // 3. Test every recipe inside skills/sculta/SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103, #790)
   const skillMd = readFileSync(join(ROOT, "skills", "sculta", "SKILL.md"), "utf-8");
   const recipes = [...skillMd.matchAll(/```sculta\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
-  assert.equal(recipes.length, 5, "SKILL.md has 5 recipes");
+  assert.equal(recipes.length, 6, "SKILL.md has 6 recipes");
   const docsReadme = readFileSync(join(ROOT, "docs", "README.md"), "utf-8");
-  assert.ok(docsReadme.includes("five smoke-tested `Sculta-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");
+  assert.ok(docsReadme.includes("six smoke-tested `Sculta-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");
   const pkgJson = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
   assert.ok(pkgJson.files.includes("docs/"), "package.json files must include docs/ so llms.txt links resolve");
   const llmsTxt = readFileSync(join(ROOT, "llms.txt"), "utf-8");
@@ -1437,7 +1453,7 @@ section(flange, 0.0)
   );
   assert.ok(prResps[3].result.messages[0].content.text.includes("flange"));
   assert.equal(prResps[4].error.code, -32602);
-  assert.equal(prResps[5].result.resources.length, 7);
+  assert.equal(prResps[5].result.resources.length, 8);
   assert.ok(prResps[6].result.contents[0].text.includes("deform("));
   assert.equal(prResps[7].error.code, -32602);
   console.log("PASS 6/6: MCP --root confinement (writes, symlinks, dangling symlinks, '..' after a symlink, .blend, load())");

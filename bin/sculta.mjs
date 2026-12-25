@@ -75,7 +75,7 @@ const VERSION = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8")
 ).version;
 
-const scriptOptions = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const scriptOptions = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const previewOptions = "[--size PX] [--view quad|front|back|right|left|top|iso]";
 const scriptUsage = `${scriptOptions} [--out|-o FILE] [--render PNG] [--draw SVG] ${previewOptions} [file|-]`;
 const commandUsage = new Map([
@@ -105,11 +105,11 @@ function printHelp() {
       `  --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n` +
       `  --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n` +
       `  --critique            Run deterministic craftsmanship lint & assembly contact checks\n` +
-      `  --profile PROFILE     Lint threshold profile: general|mechanical|print (default: general)\n` +
+      `  --profile PROFILE     Lint threshold profile: general|mechanical|print|visual (default: general)\n` +
       `  --json                Emit machine-readable JSON observation to stdout\n\n` +
       `EXAMPLES:\n` +
       `  sculta eval --scene --out scene.glb --render preview.png scene.sculta\n` +
-      `  sculta spec --topic deform   # also: curves, uv, remesh, scene\n\n` +
+      `  sculta spec --topic patterns # also: deform, curves, uv, remesh, scene, stdlib, limits\n\n` +
       `EXIT CODES:\n` +
       `  0  Success\n` +
       `  1  Script, I/O, or export error\n` +
@@ -191,7 +191,7 @@ async function main() {
       if (a === "--dialect" || a === "-d") {
         dialect = requireVal(args, i++, a, "value (pipe|compact)");
       } else if (a === "--topic" || a === "-t") {
-        topic = requireVal(args, i++, a, "value (deform|curves|uv|remesh|scene)");
+        topic = requireVal(args, i++, a, "value (patterns|deform|curves|uv|remesh|scene|stdlib|limits)");
       } else if (a === "--gbnf") {
         gbnf = true;
       } else if (a.startsWith("-")) {
@@ -357,9 +357,9 @@ async function main() {
     } else if (a === "--critique") {
       critique = true;
     } else if (a === "--profile") {
-      lintProfile = requireVal(args, i++, a, "value (general|mechanical|print)").trim().toLowerCase();
-      if (!["general", "mechanical", "print"].includes(lintProfile)) {
-        usageErr(`unknown lint profile '${lintProfile}' (expected general, mechanical, or print)`);
+      lintProfile = requireVal(args, i++, a, "value (general|mechanical|print|visual)").trim().toLowerCase();
+      if (!["general", "default", "mechanical", "mech", "print", "dfm", "visual", "prop", "asset"].includes(lintProfile)) {
+        usageErr(`unknown lint profile '${lintProfile}' (expected general, mechanical, print, or visual)`);
       }
     } else if (a === "--raw-box") {
       includeRawBox = true;

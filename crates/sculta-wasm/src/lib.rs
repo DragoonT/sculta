@@ -404,7 +404,7 @@ pub extern "C" fn sculta_session_lint(id: u32, include_raw_box: u32) -> u32 {
     sculta_session_lint_profile(id, include_raw_box, 0)
 }
 
-/// Like [`sculta_session_lint`], with lint profile code (`0` = general, `1` = mechanical, `2` = print) (#859).
+/// Like [`sculta_session_lint`], with lint profile code (`0` = general, `1` = mechanical, `2` = print, `3` = visual) (#859).
 #[no_mangle]
 pub extern "C" fn sculta_session_lint_profile(id: u32, include_raw_box: u32, profile: u32) -> u32 {
     STATE.with(|st| {
@@ -416,9 +416,10 @@ pub extern "C" fn sculta_session_lint_profile(id: u32, include_raw_box: u32, pro
             0 => sculta_core::LintProfile::General,
             1 => sculta_core::LintProfile::Mechanical,
             2 => sculta_core::LintProfile::Print,
+            3 => sculta_core::LintProfile::Visual,
             other => {
                 return s.set_err(format!(
-                    "unknown lint profile code {other} (expected 0=general, 1=mechanical, 2=print)"
+                    "unknown lint profile code {other} (expected 0=general, 1=mechanical, 2=print, 3=visual)"
                 ));
             }
         };
