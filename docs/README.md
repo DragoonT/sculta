@@ -55,7 +55,7 @@ flowchart LR
 These root files are packaged inside the `sculta` npm tarball and tuned for coding agents:
 
 - [`docs/agent-setup.md`](agent-setup.md): Self-contained interactive setup runbook for coding agents (with truncation guard and per-step checks).
-- [`skills/sculta/SKILL.md`](../skills/sculta/SKILL.md): Drop-in agent skill with five smoke-tested `Sculta-Pipe` recipes.
+- [`skills/sculta/SKILL.md`](../skills/sculta/SKILL.md): Drop-in agent skill with six smoke-tested `Sculta-Pipe` recipes.
 - [`AGENTS.md`](../AGENTS.md): Compact agent workflow rules and CLI/MCP invocation guide.
 - [`llms.txt`](../llms.txt): Self-contained machine-readable language cheat sheet and repository index.
 - [`grammar/sculta_pipe.gbnf`](../grammar/sculta_pipe.gbnf): Formal GBNF grammar for constrained local-LLM decoding.
