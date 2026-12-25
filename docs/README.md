@@ -1,6 +1,6 @@
 # Sculta Documentation
 
-Sculta (`v0.5.0`) is a headless, pure-Rust 3D polyhedral modeling engine built for AI agents, edge runtimes, CI pipelines, and developers. It runs through a native CLI (`sculta`), a zero-dependency universal npm WASM package (`sculta` for Node.js, Cloudflare Workers, Edge, and browsers), an MCP stdio server (`sculta-mcp` / `sculta-mcp`), an opt-in HTTP microservice (`sculta-server`), and an offline Python sandbox kit (`sandbox/sculta.py`).
+Sculta (`v0.5.1`) is a headless, pure-Rust 3D polyhedral modeling engine built for AI agents, edge runtimes, CI pipelines, and developers. It runs through a native CLI (`sculta`), a zero-dependency universal npm WASM package (`sculta` for Node.js, Cloudflare Workers, Edge, and browsers), an MCP stdio server (`sculta-mcp` / `sculta-mcp`), an opt-in HTTP microservice (`sculta-server`), and an offline Python sandbox kit (`sandbox/sculta.py`).
 
 ```mermaid
 flowchart LR

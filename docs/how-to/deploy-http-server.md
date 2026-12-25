@@ -28,7 +28,7 @@ curl -s http://127.0.0.1:8080/health
 Expected response:
 
 ```json
-{"status":"ok","version":"0.5.0","workers":4}
+{"status":"ok","version":"0.5.1","workers":4}
 ```
 
 ## Option B: Deploy the `FROM scratch` Docker image (AWS, Cloudflare, Cloud Run, Fly.io)
@@ -36,8 +36,8 @@ Expected response:
 The repository [`Dockerfile`](../../Dockerfile) builds static `musl` binaries (`sculta-server` and `sculta` using `--profile static-release`) and copies them into `FROM scratch` (`< 5 MB` final image) with `SCULTA_BIND=0.0.0.0:8080` and port `8080` exposed:
 
 ```bash
-docker build -t sculta-server:0.5.0 .
-docker run --rm -p 8080:8080 -e SCULTA_WORKERS=4 sculta-server:0.5.0
+docker build -t sculta-server:0.5.1 .
+docker run --rm -p 8080:8080 -e SCULTA_WORKERS=4 sculta-server:0.5.1
 ```
 
 Because the container requires zero GPU and ~15 MB RAM, it deploys directly to **AWS ECS/Fargate/App Runner**, **Cloudflare Containers**, **Google Cloud Run**, **Azure Container Apps**, **Fly.io**, **Railway**, and **Render**.

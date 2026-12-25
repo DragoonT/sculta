@@ -2,7 +2,7 @@
 # AUR package template for prebuilt static Linux binaries (#43).
 # Update `pkgver` and `sha256sums_*` from the GitHub Release `.sha256` file on each tagged release.
 pkgname=sculta-bin
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc="Pure-Rust headless 3D polyhedral modeling engine and MCP server (prebuilt static binaries)"
 arch=('x86_64' 'aarch64')
